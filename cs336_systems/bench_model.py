@@ -83,7 +83,7 @@ def main():
     dump_path = args.dump
     os.makedirs(os.path.dirname(dump_path), exist_ok=True)
     with open(dump_path, 'w') as f:
-        json.dump(times, f)
+        json.dump({'times': times, 'mem': torch.cuda.max_memory_allocated()}, f)
 
     return times
 
@@ -92,16 +92,19 @@ def run_profile(model, optim, x, y, benchmark, device=None):
     start_time = timeit.default_timer()
 
     if benchmark == 'forward':
-        out = model(x)
+        model.eval()
+        with torch.no_grad():
+            out = model(x)
     if benchmark == 'back':
         model.train()
+        optim.zero_grad()
         out = model(x)
         loss = cross_entropy(out, y)
         loss.backward()
     if benchmark == 'optim':
         model.train()
-        out = model(x)
         optim.zero_grad()
+        out = model(x)
         loss = cross_entropy(out, y)
         loss.backward()
         optim.step()
