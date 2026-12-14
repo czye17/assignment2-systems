@@ -47,7 +47,7 @@ def annotated_scaled_dot_product_attention(
     with nvtx.range('attention score matmul'):
         attention_scores = einsum(Q, K, "... query d_k, ... key d_k -> ... query key") 
 
-    with nvtx.range('attention norm and masking')
+    with nvtx.range('attention norm and masking'):
         attention_scores = attention_scores / math.sqrt(d_k)
         if mask is not None:
             attention_scores = torch.where(mask, attention_scores, float("-inf"))
