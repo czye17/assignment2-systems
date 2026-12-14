@@ -127,7 +127,7 @@ def main():
     benchmark = args.benchmark
 
     for _ in range(warmup):
-        run_profile(model, optim, x, y, benchmark)
+        run_profile(model, optim, x, y, benchmark, device)
 
     if device == 'cuda': torch.cuda.synchronize()
     with nvtx.range('measure'):
@@ -153,26 +153,34 @@ def run_profile(model, optim, x, y, benchmark, device=None):
             model.eval()
             with torch.no_grad():
                 out = model(x)
+            if device == 'cuda': torch.cuda.synchronize()
     if benchmark == 'back':
         with nvtx.range('forward pass with gradient'):
             model.train()
             optim.zero_grad()
             out = model(x)
+            if device == 'cuda': torch.cuda.synchronize()
+
         with nvtx.range('backward pass'):
             loss = cross_entropy(out, y)
             loss.backward()
+            if device == 'cuda': torch.cuda.synchronize()
     if benchmark == 'optim':
         with nvtx.range('forward pass in training'):
             model.train()
             optim.zero_grad()
             out = model(x)
+            if device == 'cuda': torch.cuda.synchronize()
+
         with nvtx.range('backward pass in training'):
             loss = cross_entropy(out, y)
             loss.backward()
+            if device == 'cuda': torch.cuda.synchronize()
+
         with nvtx.range('optimizer step in training'):
             optim.step()
+            if device == 'cuda': torch.cuda.synchronize()
 
-    if device == 'cuda': torch.cuda.synchronize()
     elapsed = timeit.default_timer() - start_time
     return elapsed
     
