@@ -2,14 +2,66 @@ import numpy as np
 import torch
 import json
 import os
+import math
 import argparse
 
 import timeit
+import torch.cuda.nvtx as nvtx
 
+from torch import Tensor
+from einops import einsum, rearrange
+from jaxtyping import Bool, Float, Int
+
+import cs336_basics
 from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.optimizer import AdamW
 from cs336_basics.data import get_batch
-from cs336_basics.nn_utils import cross_entropy
+from cs336_basics.nn_utils import cross_entropy, softmax
+
+
+def annotated_scaled_dot_product_attention(
+    Q: Float[Tensor, " ... queries d_k"],
+    K: Float[Tensor, " ... keys    d_k"],
+    V: Float[Tensor, " ... keys    d_v"],
+    mask: Bool[Tensor, " ... queries keys"] | None = None,
+) -> Float[Tensor, " ... queries d_v"]:
+    """Scaled dot-product attention.
+
+    This function implements Eq. 1 of the Transformer paper.
+
+    Args:
+        Q: Tensor of queries, may have any number of leading dimensions.
+        K: Tensor of keys, sharing leading dimensions with Q.
+        V: Tensor of values, sharding leading dimensions with Q and K.
+        mask: An (optional) mask of shape (..., seq_len, seq_len).
+            Attention scores for positions with a mask value of `False` should
+            be masked out, i.e., not affect the softmaxed attention probabilities.
+
+    Returns:
+        torch.FloatTensor of shape (..., seq_len, value_dimension)
+        with the output of running your scaled dot product attention
+        implementation with the provided key, query, and value tensors.
+    """
+    d_k = K.shape[-1]
+
+    with nvtx.range('attention score matmul'):
+        attention_scores = einsum(Q, K, "... query d_k, ... key d_k -> ... query key") 
+
+    with nvtx.range('attention norm and masking')
+        attention_scores = attention_scores / math.sqrt(d_k)
+        if mask is not None:
+            attention_scores = torch.where(mask, attention_scores, float("-inf"))
+
+    with nvtx.range('attention softmax'):
+        attention_weights = softmax(attention_scores, dim=-1)  # Softmax over the key dimension
+
+    with nvtx.range('attention output matmul'):
+        output = einsum(attention_weights, V, "... query key, ... key d_v ->  ... query d_v")
+
+    return output
+
+
+cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
 
 
 MODEL_PARAM_DICT = {
@@ -77,9 +129,11 @@ def main():
     for _ in range(warmup):
         run_profile(model, optim, x, y, benchmark)
 
-    times = []
-    for _ in range(iters):
-        times.append(run_profile(model, optim, x, y, benchmark, device))
+    if device == 'cuda': torch.cuda.synchronize()
+    with nvtx.range('measure'):
+        times = []
+        for _ in range(iters):
+            times.append(run_profile(model, optim, x, y, benchmark, device))
 
     dump_path = args.dump
     memory_gb = torch.cuda.max_memory_allocated() / 1e9 if device == 'cuda' else 0
@@ -89,27 +143,34 @@ def main():
 
     return times
 
+@nvtx.range("profile model")
 def run_profile(model, optim, x, y, benchmark, device=None):
     if device == 'cuda': torch.cuda.synchronize()
     start_time = timeit.default_timer()
 
     if benchmark == 'forward':
-        model.eval()
-        with torch.no_grad():
-            out = model(x)
+        with nvtx.range('forward pass in eval'):
+            model.eval()
+            with torch.no_grad():
+                out = model(x)
     if benchmark == 'back':
-        model.train()
-        optim.zero_grad()
-        out = model(x)
-        loss = cross_entropy(out, y)
-        loss.backward()
+        with nvtx.range('forward pass with gradient'):
+            model.train()
+            optim.zero_grad()
+            out = model(x)
+        with nvtx.range('backward pass'):
+            loss = cross_entropy(out, y)
+            loss.backward()
     if benchmark == 'optim':
-        model.train()
-        optim.zero_grad()
-        out = model(x)
-        loss = cross_entropy(out, y)
-        loss.backward()
-        optim.step()
+        with nvtx.range('forward pass in training'):
+            model.train()
+            optim.zero_grad()
+            out = model(x)
+        with nvtx.range('backward pass in training'):
+            loss = cross_entropy(out, y)
+            loss.backward()
+        with nvtx.range('optimizer step in training'):
+            optim.step()
 
     if device == 'cuda': torch.cuda.synchronize()
     elapsed = timeit.default_timer() - start_time
