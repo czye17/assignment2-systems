@@ -59,9 +59,11 @@ def main():
     parser.add_argument('--dump', type=str, help='dump path', required=True)
 
     args = parser.parse_args()
+    device = cuda_if_available()
+    if device == 'cuda': torch.cuda.reset_max_memory_allocated()
 
     model, optim = get_model_optim(args)
-    device = cuda_if_available()
+    
     dataset = generate_random_data(args)
 
     batch_size = args.batch
@@ -73,7 +75,6 @@ def main():
     benchmark = args.benchmark
 
     for _ in range(warmup):
-        if device == 'cuda': torch.cuda.synchronize()
         run_profile(model, optim, x, y, benchmark)
 
     times = []
@@ -81,9 +82,10 @@ def main():
         times.append(run_profile(model, optim, x, y, benchmark, device))
 
     dump_path = args.dump
+    memory_gb = torch.cuda.max_memory_allocated() / 1e9 if device == 'cuda' else 0
     os.makedirs(os.path.dirname(dump_path), exist_ok=True)
     with open(dump_path, 'w') as f:
-        json.dump({'times': times, 'mem': torch.cuda.max_memory_allocated()}, f)
+        json.dump({'times': times, 'mem': memory_gb}, f)
 
     return times
 
