@@ -173,3 +173,5 @@ if __name__ == '__main__':
 # uv run python -m cs336_systems.bench_model --model large --benchmark optim --dump /czye/cs336/ass2/e2ebench/optim_large.json
 # uv run python -m cs336_systems.bench_model --model xl --benchmark optim --dump /czye/cs336/ass2/e2ebench/optim_xl.json
 # uv run python -m cs336_systems.bench_model --model 10b --benchmark optim --dump /czye/cs336/ass2/e2ebench/optim_10b.json
+
+# kubectl cp aryalab/czye-336:/czye/cs336/ass2/e2ebench assignment2-systems/outputs
