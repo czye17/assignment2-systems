@@ -44,12 +44,13 @@ def build_tables(path='outputs/nsys'):
                 dataframes[f'{bench}_{size}_ctx{ctx}_{NVTX_PROJ_SUFFIX}'] = pd.read_csv(f'outputs/nsys/{bench}_{size}_ctx{ctx}_{NVTX_PROJ_SUFFIX}.csv')
 
 
-    # forward_pass_timing(model_sizes, contexts, dataframes, path)
-    # most_common_kernel(model_sizes, contexts, dataframes)
+    forward_pass_timing(model_sizes, contexts, dataframes, path)
+    most_common_kernel(model_sizes, contexts, dataframes)
+    kernel_pct(model_sizes, contexts, dataframes)
+    softmax_pct(model_sizes, contexts, dataframes)
 
 
 def forward_pass_timing(model_sizes, contexts, dataframes, path):
-    # forward pass timing
     print(f'| Model Size | Context Length | Forward (timeit) | Forward (nsys) |')
     print(f'| :--- | :---: | ---: | ---: |')
     for size in model_sizes:
@@ -66,7 +67,6 @@ def forward_pass_timing(model_sizes, contexts, dataframes, path):
 
 
 def most_common_kernel(model_sizes, contexts, dataframes):
-    # most common kernel
     print(f'| Size | Context | Forward | For (%) | For (ms) | For(#) |')
     print(f'| :--- | :---: | :--- | ---: | ---: | ---: |')
     for size in model_sizes:
@@ -98,7 +98,38 @@ def most_common_kernel(model_sizes, contexts, dataframes):
     print()
 
 
-# TODO: continue
+def kernel_pct(model_sizes, contexts, dataframes):
+    print(f'| Size | Context | Forward (%) | Backward (%) | Optim (%) |')
+    print(f'| :--- | :---: | ---: | ---: | ---: |')
+    for size in model_sizes:
+        for ctx in contexts:
+            # already sorted by total time
+            def get_mm_pct(dataframes, bench):
+                df = dataframes[f'{bench}_{size}_ctx{ctx}_{CUDA_KERNEL_SUFFIX}'] 
+                df['is_matmul'] = df['Name'].str.contains(r'gemm|cutlass', case=False)
+                mm_pct = df.loc[df['is_matmul']][['Time (%)']].sum().item()
+                return mm_pct 
+
+            forward_pct = get_mm_pct(dataframes, 'forward')
+            back_pct = get_mm_pct(dataframes, 'back')
+            optim_pct = get_mm_pct(dataframes, 'optim')
+            print(f'| {size} | {ctx} | {forward_pct:.1f} | {back_pct:.1f} | {optim_pct:.1f} |')
+    print()
+
+
+def softmax_pct(model_sizes, contexts, dataframes):
+    print(f'| Model Size | Context Length | Softmax | Matmul (Score) | Matmul (Out) | Matmul Tot |')
+    print(f'| :--- | :---: | ---: | ---: | ---: | ---: |')
+    for size in model_sizes:
+        for ctx in contexts:
+            df = dataframes[f'forward_{size}_ctx{ctx}_{NVTX_PROJ_SUFFIX}'] 
+            softmax_time = df.loc[df['Range'] == ':attention softmax']['Proj Avg (ms)'].item()
+            score_mm_time = df.loc[df['Range'] == ':attention score matmul']['Proj Avg (ms)'].item()
+            out_mm_time = df.loc[df['Range'] == ':attention output matmul']['Proj Avg (ms)'].item()
+            total_mm = out_mm_time + score_mm_time
+            
+            print(f'| {size} | {ctx} | {softmax_time:.2f} | {score_mm_time:.2f} | {out_mm_time:.2f} | {total_mm:.2f} |')
+    print()
 
 
 def main():
