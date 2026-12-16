@@ -44,10 +44,11 @@ def build_tables(path='outputs/nsys'):
                 dataframes[f'{bench}_{size}_ctx{ctx}_{NVTX_PROJ_SUFFIX}'] = pd.read_csv(f'outputs/nsys/{bench}_{size}_ctx{ctx}_{NVTX_PROJ_SUFFIX}.csv')
 
 
-    forward_pass_timing(model_sizes, contexts, dataframes, path)
-    most_common_kernel(model_sizes, contexts, dataframes)
-    kernel_pct(model_sizes, contexts, dataframes)
-    softmax_pct(model_sizes, contexts, dataframes)
+    # forward_pass_timing(model_sizes, contexts, dataframes, path)
+    # most_common_kernel(model_sizes, contexts, dataframes)
+    # kernel_pct(model_sizes, contexts, dataframes)
+    # softmax_pct(model_sizes, contexts, dataframes)
+    mixed_precision_timing(model_sizes, contexts)
 
 
 def forward_pass_timing(model_sizes, contexts, dataframes, path):
@@ -64,6 +65,33 @@ def forward_pass_timing(model_sizes, contexts, dataframes, path):
 
             print(f'| {size} | {ctx} | {json_time_avg*1e3:.2f} | {nsys_time_avg:.2f} |')
     print()
+
+
+def mixed_precision_timing(model_sizes, contexts):
+    print(f'### Forward Pass')
+    print(f'| Model Size | Context Length | FP32 | FP16 | BF16 |')
+    print(f'| :--- | :---: | ---: | ---: | ---: |')
+    for size in model_sizes:
+        for ctx in contexts:
+            def get_time(format):
+                with open(f'outputs/precision/forward_{size}_{format}.json', 'r') as jsonf:
+                    return mean(json.load(jsonf)['times'])
+            fp_32 = get_time('none')
+            bf_16 = get_time('bf16')
+            fp_16 = get_time('fp16')
+            print(f'| {size} | {ctx} | {fp_32:.2f} | {fp_16:.2f} | {bf_16:.2f} |')
+    print(f'### Backward Pass')
+    print(f'| Model Size | Context Length | FP32 | FP16 | BF16 |')
+    print(f'| :--- | :---: | ---: | ---: | ---: |')
+    for size in model_sizes:
+        for ctx in contexts:
+            def get_time(format):
+                with open(f'outputs/precision/back_{size}_{format}.json', 'r') as jsonf:
+                    return mean(json.load(jsonf)['times'])
+            fp_32 = get_time('none')
+            bf_16 = get_time('bf16')
+            fp_16 = get_time('fp16')
+            print(f'| {size} | {ctx} | {fp_32:.2f} | {fp_16:.2f} | {bf_16:.2f} |')
 
 
 def most_common_kernel(model_sizes, contexts, dataframes):
