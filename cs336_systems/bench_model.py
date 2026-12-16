@@ -106,6 +106,7 @@ def main():
     parser.add_argument('--batch', type=int, default=4, help='batch size')
 
     parser.add_argument('--benchmark', type=str, choices=['forward', 'back', 'optim'], default='forward', help='benchmark setup')
+    parser.add_argument('--precision', type=str, choices=['none', 'bf16', 'fp16'], default='none', help='use mixed precision')
     parser.add_argument('--warmup' ,type=int, default=5, help='warmup')
     parser.add_argument('--bench_iter', type=int, default=10, help='benchmark iter')
     parser.add_argument('--dump', type=str, help='dump path', required=True)
@@ -125,15 +126,29 @@ def main():
     warmup = args.warmup
     iters = args.bench_iter
     benchmark = args.benchmark
+    mixed_precision, mixed_dtype = get_precision(args.precision)
 
     for _ in range(warmup):
-        run_profile(model, optim, x, y, benchmark, device)
+        if mixed_precision:
+            with torch.autocast(device_type='cuda', dtype=mixed_dtype):
+                run_profile(model, optim, x, y, benchmark, device)
+        else:
+            run_profile(model, optim, x, y, benchmark, device)
 
     if device == 'cuda': torch.cuda.synchronize()
+    # torch.cuda.memory._record_memory_history(max_entries=1000000)
     with nvtx.range('measure'):
         times = []
         for _ in range(iters):
-            times.append(run_profile(model, optim, x, y, benchmark, device))
+            if mixed_precision:
+                with torch.autocast(device_type='cuda', dtype=mixed_dtype):
+                    times.append(run_profile(model, optim, x, y, benchmark, device))
+            else:
+                times.append(run_profile(model, optim, x, y, benchmark, device))
+
+    # mem_snapshot_path = f'{args.dump.split('.')[0]}_mem_snap.pickle'
+    # torch.cuda.memory._dump_snapshot(mem_snapshot_path)
+    # torch.cuda.memory._record_memory_history(enabled=None)
 
     dump_path = args.dump
     memory_gb = torch.cuda.max_memory_allocated() / 1e9 if device == 'cuda' else 0
@@ -142,6 +157,7 @@ def main():
         json.dump({'times': times, 'mem': memory_gb}, f)
 
     return times
+
 
 @nvtx.range("profile model")
 def run_profile(model, optim, x, y, benchmark, device=None):
@@ -200,6 +216,16 @@ def get_model_optim(args):
 
     optim = AdamW(params=model.parameters())
     return model, optim
+
+
+def get_precision(precision_str):
+    if precision_str == 'none':
+        return False, None
+    str_to_type = {
+        'bf16': torch.bfloat16,
+        'fp16': torch.float16
+    }
+    return True, str_to_type[precision_str]
 
 
 def generate_random_data(args):
