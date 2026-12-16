@@ -107,6 +107,7 @@ def main():
 
     parser.add_argument('--benchmark', type=str, choices=['forward', 'back', 'optim'], default='forward', help='benchmark setup')
     parser.add_argument('--precision', type=str, choices=['none', 'bf16', 'fp16'], default='none', help='use mixed precision')
+    parser.add_argument('--memory', action='store_true', help='profile memory')
     parser.add_argument('--warmup' ,type=int, default=5, help='warmup')
     parser.add_argument('--bench_iter', type=int, default=10, help='benchmark iter')
     parser.add_argument('--dump', type=str, help='dump path', required=True)
@@ -136,7 +137,10 @@ def main():
             run_profile(model, optim, x, y, benchmark, device)
 
     if device == 'cuda': torch.cuda.synchronize()
-    # torch.cuda.memory._record_memory_history(max_entries=1000000)
+
+    if args.memory: 
+        torch.cuda.memory._record_memory_history(max_entries=1000000)
+
     with nvtx.range('measure'):
         times = []
         for _ in range(iters):
@@ -146,9 +150,10 @@ def main():
             else:
                 times.append(run_profile(model, optim, x, y, benchmark, device))
 
-    # mem_snapshot_path = f'{args.dump.split('.')[0]}_mem_snap.pickle'
-    # torch.cuda.memory._dump_snapshot(mem_snapshot_path)
-    # torch.cuda.memory._record_memory_history(enabled=None)
+    if args.memory:
+        mem_snapshot_path = f'{args.dump.split('.')[0]}_mem_snap.pickle'
+        torch.cuda.memory._dump_snapshot(mem_snapshot_path)
+        torch.cuda.memory._record_memory_history(enabled=None)
 
     dump_path = args.dump
     memory_gb = torch.cuda.max_memory_allocated() / 1e9 if device == 'cuda' else 0
@@ -269,6 +274,6 @@ if __name__ == '__main__':
 # uv run python -m cs336_systems.bench_model --model xl --benchmark optim --dump /czye/cs336/ass2/e2ebench/optim_xl.json
 # uv run python -m cs336_systems.bench_model --model 10b --benchmark optim --dump /czye/cs336/ass2/e2ebench/optim_10b.json
 
-# kubectl cp aryalab/czye-336:/czye/cs336/ass2/e2ebench outputs/e2e/
+# kubectl cp czye-336:/czye/cs336/ass2/e2ebench outputs/e2e/
 
-# kubectl cp aryalab/czye-336:/czye/cs336/ass2/nsys outputs/nsys/
+# kubectl cp czye-336:/czye/cs336/ass2/nsys outputs/nsys/

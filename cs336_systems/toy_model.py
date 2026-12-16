@@ -35,10 +35,15 @@ def main():
 
         print(f'fc1 dtype: {model.fc1(x).dtype}')
         print(f'ln dtype: {model.ln(x).dtype}')
+        # layer norm uses full 32-bit precision to prevent overflow 
+        # when squaring the input
         y = model(x)
         print(f'output dtype: {y.dtype}')
         loss = mse(y, x)
         print(f'loss dtype: {loss.dtype}')
+        # loss requires full 32-bit precision due to exponent and log
+        # and is the initial value for backprop, so is more important
+        # than intermediate values such as logits/activations
         loss.backward()
         for p in model.parameters():
             print(f'param grad dtype {p.grad.dtype}')
@@ -52,15 +57,14 @@ def main():
 
         print(f'fc1 dtype: {model.fc1(x).dtype}')
         print(f'ln dtype: {model.ln(x).dtype}')
-        # layer norm uses full 32-bit precision to prevent overflow 
-        # when squaring the input
+        # even if using BF16 which has same dynamic range as FP32,
+        # the lack of precision for 16-bit means autocast will upcast
+        # layer norm. For example, summing many small numbers can lead
+        # to inaccurate statistics, if many rounded to 0.
         y = model(x)
         print(f'output dtype: {y.dtype}')
         loss = mse(y, x)
         print(f'loss dtype: {loss.dtype}')
-        # loss requires full 32-bit precision due to exponent and log
-        # and is the initial value for backprop, so is more important
-        # than intermediate values such as logits/activations
         loss.backward()
         for p in model.parameters():
             print(f'param grad dtype {p.grad.dtype}')
