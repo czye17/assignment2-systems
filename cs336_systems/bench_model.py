@@ -114,7 +114,7 @@ def main():
 
     args = parser.parse_args()
     device = cuda_if_available()
-    if device == 'cuda': torch.cuda.reset_max_memory_allocated()
+    if device == 'cuda': torch.cuda.reset_peak_memory_stats()
 
     model, optim = get_model_optim(args)
     
@@ -139,7 +139,7 @@ def main():
     if device == 'cuda': torch.cuda.synchronize()
 
     if args.memory: 
-        torch.cuda.memory._record_memory_history(max_entries=1000000)
+        torch.cuda.memory._record_memory_history(max_entries=1000000, stacks='python')
 
     with nvtx.range('measure'):
         times = []
