@@ -63,8 +63,13 @@ def annotated_scaled_dot_product_attention(
 
 cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
 
-
 MODEL_PARAM_DICT = {
+    'tiny': {
+        'd_model': 32,
+        'd_ff': 32,
+        'num_layers': 4,
+        'num_heads': 4
+    },
     'small': {
         'd_model': 768,
         'd_ff': 3072,
@@ -100,7 +105,7 @@ MODEL_PARAM_DICT = {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', type=str, choices=['small' ,'medium', 'large', 'xl', '10b'], default='small', help='model size')
+    parser.add_argument('--model', type=str, choices=['tiny', 'small' ,'medium', 'large', 'xl', '10b'], default='small', help='model size')
     parser.add_argument('--ctxt', type=int, default=512, help='context length')
     parser.add_argument('--vocab', type=int, default=10000, help='vocab size')
     parser.add_argument('--batch', type=int, default=4, help='batch size')
@@ -108,6 +113,7 @@ def main():
     parser.add_argument('--benchmark', type=str, choices=['forward', 'back', 'optim'], default='forward', help='benchmark setup')
     parser.add_argument('--precision', type=str, choices=['none', 'bf16', 'fp16'], default='none', help='use mixed precision')
     parser.add_argument('--memory', action='store_true', help='profile memory')
+    parser.add_argument('--checkpoint', type=int, help='number of checkpoints')
     parser.add_argument('--warmup' ,type=int, default=5, help='warmup')
     parser.add_argument('--bench_iter', type=int, default=10, help='benchmark iter')
     parser.add_argument('--dump', type=str, help='dump path', required=True)
@@ -128,13 +134,14 @@ def main():
     iters = args.bench_iter
     benchmark = args.benchmark
     mixed_precision, mixed_dtype = get_precision(args.precision)
+    checkpoint = args.checkpoint
 
     for _ in range(warmup):
         if mixed_precision:
             with torch.autocast(device_type='cuda', dtype=mixed_dtype):
-                run_profile(model, optim, x, y, benchmark, device)
+                run_profile(model, optim, x, y, benchmark, device=device, checkpoint=checkpoint)
         else:
-            run_profile(model, optim, x, y, benchmark, device)
+            run_profile(model, optim, x, y, benchmark, device=device, checkpoint=checkpoint)
 
     if device == 'cuda': torch.cuda.synchronize()
 
@@ -146,9 +153,9 @@ def main():
         for _ in range(iters):
             if mixed_precision:
                 with torch.autocast(device_type='cuda', dtype=mixed_dtype):
-                    times.append(run_profile(model, optim, x, y, benchmark, device))
+                    times.append(run_profile(model, optim, x, y, benchmark, device=device, checkpoint=checkpoint))
             else:
-                times.append(run_profile(model, optim, x, y, benchmark, device))
+                times.append(run_profile(model, optim, x, y, benchmark, device=device, checkpoint=checkpoint))
 
     if args.memory:
         mem_snapshot_path = f'{args.dump.split('.')[0]}_mem_snap.pickle'
@@ -165,7 +172,7 @@ def main():
 
 
 @nvtx.range("profile model")
-def run_profile(model, optim, x, y, benchmark, device=None):
+def run_profile(model, optim, x, y, benchmark, device=None, checkpoint=None):
     if device == 'cuda': torch.cuda.synchronize()
     start_time = timeit.default_timer()
 
@@ -173,13 +180,13 @@ def run_profile(model, optim, x, y, benchmark, device=None):
         with nvtx.range('forward pass in eval'):
             model.eval()
             with torch.no_grad():
-                out = model(x)
+                out = model(x, checkpoint)
             if device == 'cuda': torch.cuda.synchronize()
     if benchmark == 'back':
         with nvtx.range('forward pass with gradient'):
             model.train()
             optim.zero_grad()
-            out = model(x)
+            out = model(x, checkpoint)
             if device == 'cuda': torch.cuda.synchronize()
 
         with nvtx.range('backward pass'):
@@ -190,7 +197,7 @@ def run_profile(model, optim, x, y, benchmark, device=None):
         with nvtx.range('forward pass in training'):
             model.train()
             optim.zero_grad()
-            out = model(x)
+            out = model(x, checkpoint)
             if device == 'cuda': torch.cuda.synchronize()
 
         with nvtx.range('backward pass in training'):
@@ -255,6 +262,8 @@ if __name__ == '__main__':
 
 
 # usage 
+
+# uv run python -m cs336_systems.bench_model --model tiny --benchmark forward
 
 # uv run python -m cs336_systems.bench_model --model small --benchmark forward --dump /czye/cs336/ass2/e2ebench/forward_small.json
 # uv run python -m cs336_systems.bench_model --model medium --benchmark forward --dump /czye/cs336/ass2/e2ebench/forward_med.json

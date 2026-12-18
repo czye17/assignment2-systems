@@ -10,6 +10,7 @@ import einx
 import torch
 import torch.nn as nn
 import torch.cuda.nvtx as nvtx
+from torch.utils.checkpoint import checkpoint
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
@@ -230,7 +231,7 @@ class BasicsTransformerLM(nn.Module):
         n_params = sum(p.numel() for p in self.parameters())
         return n_params
 
-    def forward(self, x: Int[Tensor, " ... sequence_length"]) -> Float[Tensor, " ... sequence_length vocab_size"]:
+    def forward(self, x: Int[Tensor, " ... sequence_length"], num_check=None) -> Float[Tensor, " ... sequence_length vocab_size"]:
         """
         Args:
             x: Input IDs for language modeling.
@@ -249,9 +250,21 @@ class BasicsTransformerLM(nn.Module):
         # x = self.positional_encoder(embedded_tokens, positions)
         x = embedded_tokens
 
-        for layer in self.layers:
-            # (batch size, sequence_length, d_model)
-            x = layer(x)
+        if num_check is not None:
+            assert len(self.layers) % num_check == 0
+            check_size = len(self.layers) // num_check
+            
+            def checkpoint_blocks(x, c):
+                for i in range(check_size):
+                    x = self.layers[c + i](x)
+                return x
+
+            for c in range(num_check):
+                x = checkpoint(checkpoint_blocks, x, c * check_size, use_reentrant=False)
+        else:
+            for layer in self.layers:
+                # (batch size, sequence_length, d_model)
+                x = layer(x)
         # (batch size, sequence_length, d_model)
         x = self.ln_final(x)
         # (batch size, sequence_length, vocab_size)
