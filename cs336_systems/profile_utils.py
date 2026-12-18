@@ -48,7 +48,8 @@ def build_tables(path='outputs/nsys'):
     # most_common_kernel(model_sizes, contexts, dataframes)
     # kernel_pct(model_sizes, contexts, dataframes)
     # softmax_pct(model_sizes, contexts, dataframes)
-    mixed_precision_timing(model_sizes, contexts)
+    # mixed_precision_timing(model_sizes, contexts)
+    peak_memory(contexts)
 
 
 def forward_pass_timing(model_sizes, contexts, dataframes, path):
@@ -64,6 +65,31 @@ def forward_pass_timing(model_sizes, contexts, dataframes, path):
             nsys_time_avg = df['Proj Avg (ms)'].loc[df['Range'] == ':forward pass in eval'].item()
 
             print(f'| {size} | {ctx} | {json_time_avg*1e3:.2f} | {nsys_time_avg:.2f} |')
+    print()
+
+
+def peak_memory(contexts):
+    print(f'### Peak Memory in Forward Pass')
+    print(f'| Context Length | FP32 (GB) | BF16 (GB) |')
+    print(f'| :---: | ---: | ---: |')
+    for ctx in contexts:
+        def get_time(format):
+            with open(f'outputs/memory/forward_med_ctx{ctx}_{format}.json', 'r') as jsonf:
+                return json.load(jsonf)['mem']
+        fp_32 = get_time('none')
+        bf_16 = get_time('bf16')
+        print(f'| {ctx} | {fp_32:.2f} | {bf_16:.2f} |')
+    print()
+    print(f'### Peak Memory in Full Training Step Pass')
+    print(f'| Context Length | FP32 (GB) | BF16 (GB) |')
+    print(f'| :--- | ---: | ---: |')
+    for ctx in contexts:
+        def get_time(format):
+            with open(f'outputs/memory/optim_med_ctx{ctx}_{format}.json', 'r') as jsonf:
+                return json.load(jsonf)['mem']
+        fp_32 = get_time('none')
+        bf_16 = get_time('bf16')
+        print(f'| {ctx} | {fp_32:.2f} | {bf_16:.2f} |')
     print()
 
 
