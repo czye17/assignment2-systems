@@ -62,17 +62,15 @@ def main():
                         profile_attention(ctx, dim)
                     for t in range(bench_iter):
                         for_times.append(profile_attention(ctx, dim))
+                    output_dict[str((dim, ctx))] = {'forward_time': for_times}
                 except torch.cuda.OutOfMemoryError:
                     print(f'OOM error at dim {dim} and seq len {ctx}: forward pass.')
                     output_dict[str((dim, ctx))] = 'OOM'
                     skip_larger = True
 
-                torch.cuda.empty_cache()
-
-                output_dict[str((dim, ctx))] = {'forward_time': for_times}
-
                 with open(output_path, 'w') as f:
                     json.dump(output_dict, f)
+                torch.cuda.empty_cache()
 
                 if skip_larger: break # move to next dimension
 
@@ -83,17 +81,19 @@ def main():
                         back_t, back_m = profile_attention_backwards(ctx, dim)
                         back_times.append(back_t)
                         back_mem.append(back_m)
+                    output_dict[str((dim, ctx))]['back_time'] = back_times
+                    output_dict[str((dim, ctx))]['back_mem'] = back_mem
                 except torch.cuda.OutOfMemoryError:
                     print(f'OOM error at dim {dim} and seq len {ctx}: backward pass.')
                     output_dict[str((dim, ctx))]['back_time'] = 'OOM'
                     output_dict[str((dim, ctx))]['back_mem'] = 'OOM'
-                    continue
-
-                output_dict[str((dim, ctx))]['back_time'] = back_times
-                output_dict[str((dim, ctx))]['back_mem'] = back_mem
+                    skip_larger = True
 
                 with open(output_path, 'w') as f:
                     json.dump(output_dict, f)
+                torch.cuda.empty_cache()
+
+                if skip_larger: break # move to next dimension
 
 
 def cuda_if_available():
