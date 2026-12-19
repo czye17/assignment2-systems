@@ -52,9 +52,9 @@ def main():
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     for dim in MODEL_DIM:
+        skip_larger_back = False
         for ctx in CONTEXT_LENGTH:
                 skip_larger = False
-                skip_larger_back = False
                 for_times = []
                 back_times = []
                 back_mem = []
