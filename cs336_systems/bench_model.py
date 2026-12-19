@@ -9,11 +9,12 @@ import timeit
 import torch.cuda.nvtx as nvtx
 
 from torch import Tensor
+import torch.nn as nn
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 
 import cs336_basics
-from cs336_basics.model import BasicsTransformerLM
+from cs336_basics.model import BasicsTransformerLM, RotaryEmbedding, CausalMultiHeadSelfAttention, SwiGLU, RMSNorm
 from cs336_basics.optimizer import AdamW
 from cs336_basics.data import get_batch
 from cs336_basics.nn_utils import cross_entropy, softmax
@@ -61,7 +62,63 @@ def annotated_scaled_dot_product_attention(
     return output
 
 
-cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
+class AnnotatedTransformerBlock(nn.Module):
+    """A single Transformer layer.
+
+    This implements a single layer of the Transformer, as described in section 3.1
+    of the paper.
+
+    Args:
+        d_model: int
+            The dimensionality of the model embeddings and sublayer outputs.
+        num_heads: int
+            Number of heads to use in multi-headed attention. `d_model` must be
+            evenly divisible by `num_heads`.
+        d_ff: int
+            Dimensionality of the feed-forward inner layer (section 3.3).
+
+    Returns:
+        FloatTensor of shape `(batch_size, sequence_length, d_model)`.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        positional_encoder: RotaryEmbedding | None,
+    ):
+        super().__init__()
+        self.attn = CausalMultiHeadSelfAttention(
+            d_model=d_model,
+            num_heads=num_heads,
+            positional_encoder=positional_encoder,
+        )
+        self.ffn = SwiGLU(d_model=d_model, d_ff=d_ff)
+        self.ln1 = RMSNorm(d_model)
+        self.ln2 = RMSNorm(d_model)
+
+    def forward(self, x: torch.Tensor):
+        """
+        Args:
+            x: FloatTensor of shape `(batch_size, sequence_length, d_model)`.
+                The input to process with the Transformer block.
+
+        Returns:
+            FloatTensor of shape `(batch_size, sequence_length, d_model)`.
+        """
+        # NOTE: this is a pre-norm Transformer, and differs from the original
+        # description in the paper.
+        # Apply the multi-head self-attention sublayer
+        with nvtx.range('transformer block forward pass'):
+            x_attn = self.attn(self.ln1(x))
+            attn_sublayer_output = x + x_attn
+
+            # Apply the feed-forward sublayer
+            x_ffn = self.ffn(self.ln2(attn_sublayer_output))
+            ffn_sublayer_output = attn_sublayer_output + x_ffn
+        return ffn_sublayer_output
+
 
 MODEL_PARAM_DICT = {
     'tiny': {
@@ -114,6 +171,7 @@ def main():
     parser.add_argument('--precision', type=str, choices=['none', 'bf16', 'fp16'], default='none', help='use mixed precision')
     parser.add_argument('--memory', action='store_true', help='profile memory')
     parser.add_argument('--checkpoint', type=int, help='number of checkpoints')
+    parser.add_argument('--compile', action='store_true', help='compile')
     parser.add_argument('--warmup' ,type=int, default=5, help='warmup')
     parser.add_argument('--bench_iter', type=int, default=10, help='benchmark iter')
     parser.add_argument('--dump', type=str, help='dump path', required=True)
@@ -121,6 +179,10 @@ def main():
     args = parser.parse_args()
     device = cuda_if_available()
     if device == 'cuda': torch.cuda.reset_peak_memory_stats()
+    if not args.compile:
+        cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
+        cs336_basics.model.TransformerBlock = AnnotatedTransformerBlock
+
 
     model, optim = get_model_optim(args)
     
@@ -222,6 +284,8 @@ def get_model_optim(args):
     num_heads = model_params['num_heads']
     d_ff = model_params['d_ff']
     model = BasicsTransformerLM(vocab_size=vocab, context_length = context_length, d_model = d_model, num_layers = num_layers, num_heads = num_heads, d_ff=d_ff)
+    if args.compile:
+        model = torch.compile(model)
 
     device = cuda_if_available()
     model.to(device)

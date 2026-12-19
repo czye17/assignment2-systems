@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -43,26 +44,40 @@ def get_random_inputs(context_length, model_dim, batch_size=8, device=None):
     return torch.randn((batch_size, context_length, model_dim), device=device, requires_grad=True)
 
 
+def get_output_path(args):
+    if args.compile:
+        return '/czye/cs336/ass2/flashattention/compile_benchmark.json'
+    else:
+        return '/czye/cs336/ass2/flashattention/init_benchmark.json'
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--compile', action='store_true', help='compile')
+    args = parser.parse_args()
+
     warmup = 10
     bench_iter = 100
     output_dict = {}
 
-    output_path = '/czye/cs336/ass2/flashattention/init_benchmark.json'
+    output_path = get_output_path(args)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     for dim in MODEL_DIM:
         skip_larger_back = False
         for ctx in CONTEXT_LENGTH:
+                torch._dynamo.reset()
+                attn_fn = torch.compile(scaled_dot_product_attention, dynamic=False) if args.compile else scaled_dot_product_attention
+
                 skip_larger = False
                 for_times = []
                 back_times = []
                 back_mem = []
                 try:
                     for i in range(warmup):
-                        profile_attention(ctx, dim)
+                        profile_attention(ctx, dim, attn_fn=attn_fn)
                     for t in range(bench_iter):
-                        for_times.append(profile_attention(ctx, dim))
+                        for_times.append(profile_attention(ctx, dim, attn_fn=attn_fn))
                     output_dict[str((dim, ctx))] = {'forward_time': for_times}
                 except torch.cuda.OutOfMemoryError:
                     print(f'OOM error at dim {dim} and seq len {ctx}: forward pass.')
@@ -78,9 +93,9 @@ def main():
 
                 try:
                     for i in range(warmup):
-                        profile_attention_backwards(ctx, dim)
+                        profile_attention_backwards(ctx, dim, attn_fn=attn_fn)
                     for t in range(bench_iter):
-                        back_t, back_m = profile_attention_backwards(ctx, dim)
+                        back_t, back_m = profile_attention_backwards(ctx, dim, attn_fn=attn_fn)
                         back_times.append(back_t)
                         back_mem.append(back_m)
                     output_dict[str((dim, ctx))]['back_time'] = back_times
@@ -105,28 +120,31 @@ def cuda_if_available():
         return 'cpu'
             
 
-def profile_attention(ctx, dim):
+def profile_attention(ctx, dim, attn_fn=None):
     device = cuda_if_available()
     q = get_random_inputs(ctx, dim, device=device)
     k = get_random_inputs(ctx, dim, device=device)
     v = get_random_inputs(ctx, dim, device=device)
 
+    attention = scaled_dot_product_attention if attn_fn is None else attn_fn
+
     if device == 'cuda': torch.cuda.synchronize()
     start_time = timeit.default_timer()
 
-    scaled_dot_product_attention(q, k, v)
+    attention(q, k, v)
 
     if device == 'cuda': torch.cuda.synchronize()
     elapsed = timeit.default_timer() - start_time
     return elapsed
 
 
-def profile_attention_backwards(ctx, dim):
+def profile_attention_backwards(ctx, dim, attn_fn=None):
     device = cuda_if_available()
     q = get_random_inputs(ctx, dim, device=device)
     k = get_random_inputs(ctx, dim, device=device)
     v = get_random_inputs(ctx, dim, device=device)
-    out = scaled_dot_product_attention(q, k, v)
+    attention = scaled_dot_product_attention if attn_fn is None else attn_fn
+    out = attention(q, k, v)
     loss = out.sum()
 
     memory_gb = torch.cuda.memory_allocated() / 1e9 if device == 'cuda' else 0

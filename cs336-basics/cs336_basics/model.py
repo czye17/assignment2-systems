@@ -9,7 +9,6 @@ import warnings
 import einx
 import torch
 import torch.nn as nn
-import torch.cuda.nvtx as nvtx
 from torch.utils.checkpoint import checkpoint
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
@@ -393,13 +392,10 @@ class TransformerBlock(nn.Module):
         # NOTE: this is a pre-norm Transformer, and differs from the original
         # description in the paper.
         # Apply the multi-head self-attention sublayer
-        with nvtx.range('transformer block forward pass'):
-            x_attn = self.attn(self.ln1(x))
-            attn_sublayer_output = x + x_attn
-
-            # Apply the feed-forward sublayer
-            x_ffn = self.ffn(self.ln2(attn_sublayer_output))
-            ffn_sublayer_output = attn_sublayer_output + x_ffn
+        x_attn = self.attn(self.ln1(x))
+        attn_sublayer_output = x + x_attn
+        x_ffn = self.ffn(self.ln2(attn_sublayer_output))
+        ffn_sublayer_output = attn_sublayer_output + x_ffn
         return ffn_sublayer_output
 
 
