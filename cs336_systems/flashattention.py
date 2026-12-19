@@ -54,6 +54,7 @@ def main():
     for dim in MODEL_DIM:
         for ctx in CONTEXT_LENGTH:
                 skip_larger = False
+                skip_larger_back = False
                 for_times = []
                 back_times = []
                 back_mem = []
@@ -73,6 +74,7 @@ def main():
                 torch.cuda.empty_cache()
 
                 if skip_larger: break # move to next dimension
+                if skip_larger_back: continue # try only forward
 
                 try:
                     for i in range(warmup):
@@ -87,13 +89,11 @@ def main():
                     print(f'OOM error at dim {dim} and seq len {ctx}: backward pass.')
                     output_dict[str((dim, ctx))]['back_time'] = 'OOM'
                     output_dict[str((dim, ctx))]['back_mem'] = 'OOM'
-                    skip_larger = True
+                    skip_larger_back = True
 
                 with open(output_path, 'w') as f:
                     json.dump(output_dict, f)
                 torch.cuda.empty_cache()
-
-                if skip_larger: break # move to next dimension
 
 
 def cuda_if_available():
