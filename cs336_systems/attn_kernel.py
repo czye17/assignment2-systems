@@ -3,14 +3,10 @@ import math
 import torch
 from einops import einsum, rearrange
 
+import triton
+import triton.language as tl
 
 TILE_SIZE = 16
-
-# TODO: implement PyTorch FlashAttention
-
-# rescaled_input = x - torch.max(x, dim=dim, keepdim=True)[0]
-# exponentiated_rescaled_input = torch.exp(rescaled_input)
-# return exponentiated_rescaled_input / torch.sum(exponentiated_rescaled_input, dim=dim, keepdim=True)
 
 class PyFlashAttention(torch.autograd.Function):
     @staticmethod
@@ -36,7 +32,7 @@ class PyFlashAttention(torch.autograd.Function):
 
                 q_tile = q[..., q_tile_start:q_tile_end, :]
                 k_tile = k[..., k_tile_start:k_tile_end, :]
-                v_tile = v[..., k_tile_start:k_tile_end, :]
+                
                 # pdb.set_trace()
 
                 tile_scores = einsum(q_tile, k_tile, '... tq d, ... tk d  -> ... tq tk') / math.sqrt(d_k)
@@ -48,6 +44,7 @@ class PyFlashAttention(torch.autograd.Function):
                 tile_row_sum_exp = tile_row_sum_exp * torch.exp(tile_row_maxes - new_maxes) + torch.sum(tile_exp, dim=-1, keepdim=True)
                 # pdb.set_trace()
 
+                v_tile = v[..., k_tile_start:k_tile_end, :]
                 tile_sum_exp_v = einsum(tile_exp, v_tile, '... tq tk, ... tk dv -> ... tq dv')
                 tile_row_sum_exp_v = tile_row_sum_exp_v * torch.exp(tile_row_maxes - new_maxes) + tile_sum_exp_v
                 # pdb.set_trace()
@@ -67,3 +64,135 @@ class PyFlashAttention(torch.autograd.Function):
     @staticmethod
     def backward():
         raise NotImplementedError
+
+
+class TritonFlashAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, is_causal=False):
+        input_shape = q.shape
+        q = rearrange(q, '... n d -> (...) n d')
+        k = rearrange(k, '... n d -> (...) n d')
+        v = rearrange(v, '... n d -> (...) n d')
+
+        device = q.device
+        BATCH_DIM, N_QUERIES, D = q.shape
+        N_KEYS = v.shape[-2]
+
+        assert N_QUERIES % TILE_SIZE == 0, 'TILE_SIZE divides N_QUERIES'
+        assert N_KEYS % TILE_SIZE == 0, 'TILE_SIZE divides N_KEYS'
+
+        out = torch.empty((BATCH_DIM, N_QUERIES, D), device=device)
+        log_sum_exp = torch.empty((BATCH_DIM, N_QUERIES), device=device)
+
+        flash_fwd_kernel[(triton.cdiv(N_QUERIES, TILE_SIZE), BATCH_DIM)](
+            q, k, v, out, log_sum_exp,
+            q.stride(0), q.stride(1), q.stride(2),
+            k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2),
+            out.stride(0), out.stride(1), out.stride(2),
+            log_sum_exp.stride(0), log_sum_exp.stride(1),
+            N_QUERIES, N_KEYS, 1/tl.sqrt(D), D,
+            TILE_SIZE, TILE_SIZE
+        )
+
+        ctx.save_for_backward(q, k, v, log_sum_exp, out)
+        return out.view(input_shape[:-2])
+
+
+    @staticmethod
+    def backward():
+        raise NotImplementedError
+
+
+@triton.jit
+def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
+                     stride_qb, stride_qq, stride_qd,
+                     stride_kb, stride_kk, stride_kd,
+                     stride_vb, stride_vk, stride_vd,
+                     stride_ob, stride_oq, stride_od,
+                     stride_lb, stride_lq,
+                     N_QUERIES, N_KEYS, scale, D: tl.constexpr,
+                     Q_TILE_SIZE: tl.constexpr,
+                     K_TILE_SIZE: tl.constexpr):
+        
+    # Program indices
+    query_tile_index = tl.program_id(0)
+    batch_index = tl.program_id(1)
+
+    # Offset each pointer with the corresponding batch index
+    # multiplied with the batch stride for each tensor
+    Q_block_ptr = tl.make_block_ptr(
+        Q_ptr + batch_index * stride_qb,
+        shape=(N_QUERIES, D),
+        strides=(stride_qq, stride_qd),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, D),
+        order=(1, 0),
+    )
+
+    K_block_ptr = tl.make_block_ptr(
+        K_ptr + batch_index * stride_kb,
+        shape=(N_KEYS, D),
+        strides=(stride_kk, stride_kd),
+        offsets=(0, 0),
+        block_shape=(K_TILE_SIZE, D),
+        order=(1, 0),
+    )
+
+    V_block_ptr = tl.make_block_ptr(
+        V_ptr + batch_index * stride_vb,
+        shape=(N_KEYS, D),
+        strides=(stride_vk, stride_vd),
+        offsets=(0, 0),
+        block_shape=(K_TILE_SIZE, D),
+        order=(1, 0),
+    )
+
+    O_block_ptr = tl.make_block_ptr(
+        O_ptr + batch_index * stride_ob,
+        shape=(N_QUERIES, D),
+        strides=(stride_oq, stride_od),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, D),
+        order=(1, 0),
+    )
+
+    L_block_ptr = tl.make_block_ptr(
+        L_ptr + batch_index * stride_lb,
+        shape=(N_QUERIES),
+        strides=(stride_lq),
+        offsets=(query_tile_index * Q_TILE_SIZE),
+        block_shape=(Q_TILE_SIZE),
+        order=(0),
+    )
+
+    tile_row_maxes = tl.full((Q_TILE_SIZE,), float("-inf"), dtype=tl.float32)
+    tile_row_sum_exp = tl.full((Q_TILE_SIZE,), 0, dtype=tl.float32)
+    tile_row_sum_exp_v = tl.full((Q_TILE_SIZE, D), 0, dtype=tl.float32)
+
+    q_tile = tl.load(Q_block_ptr)
+
+    for i in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
+        k_tile = tl.load(K_block_ptr)
+        tile_scores = tl.dot(q_tile, tl.trans(k_tile)) / scale
+        tile_maxes = tl.max(tile_scores, axis=1)
+        new_maxes = tl.maximum(tile_row_maxes, tile_maxes)
+
+        tile_exp = tl.exp(tile_scores - new_maxes[:,None])
+        tile_row_sum_exp = tile_row_sum_exp * tl.exp(tile_row_maxes - new_maxes) 
+        tile_row_sum_exp = tile_row_sum_exp + tile_exp
+
+        v_tile = tl.load(V_block_ptr)
+        tile_row_sum_exp_v = tile_row_sum_exp_v * (tl.exp(tile_row_maxes - new_maxes)[:,None]) 
+        tile_row_sum_exp_v = tl.dot(tile_exp.to(v_tile.dtype), tl.trans(v_tile), acc=tile_row_sum_exp_v)
+
+        tile_row_maxes = new_maxes
+
+        K_block_ptr.advance((K_TILE_SIZE, 0))
+        V_block_ptr.advance((K_TILE_SIZE, 0))
+
+    output = (tile_row_sum_exp_v / tile_row_sum_exp[:,None]).to(q_tile.dtype)
+    tl.store(O_block_ptr, output)
+
+    log_sum_exp = tl.log(tile_row_sum_exp) + tile_row_maxes
+    tl.store(L_block_ptr, log_sum_exp)
