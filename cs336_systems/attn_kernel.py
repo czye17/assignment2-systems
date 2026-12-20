@@ -17,14 +17,15 @@ class PyFlashAttention(torch.autograd.Function):
 
         num_q_tiles = n_q // TILE_SIZE
         num_k_tiles = n_k // TILE_SIZE
-        outputs = torch.zeros((*batch_dims, n_q, d_v), device=device)
+        outputs = torch.zeros((*batch_dims, n_q, d_v), device=device, dtype=q.dtype)
         log_sum_exp = torch.zeros((*batch_dims, n_q, 1), device=device)
 
         for i in range(num_q_tiles):
             tile_row_maxes = torch.zeros((*batch_dims, TILE_SIZE, 1), device=device) - torch.inf
             tile_row_sum_exp = torch.zeros((*batch_dims, TILE_SIZE, 1), device=device)
             tile_row_sum_exp_v = torch.zeros((*batch_dims, TILE_SIZE, d_v), device=device)
-            for j in range(num_k_tiles):
+            k_tile_range = min(i+1, num_k_tiles) if is_causal else num_k_tiles
+            for j in range(k_tile_range):
                 q_tile_start = i * TILE_SIZE
                 q_tile_end = min((i+1)*TILE_SIZE, n_q)
                 k_tile_start = j * TILE_SIZE
@@ -32,10 +33,11 @@ class PyFlashAttention(torch.autograd.Function):
 
                 q_tile = q[..., q_tile_start:q_tile_end, :]
                 k_tile = k[..., k_tile_start:k_tile_end, :]
-                
-                # pdb.set_trace()
-
                 tile_scores = einsum(q_tile, k_tile, '... tq d, ... tk d  -> ... tq tk') / math.sqrt(d_k)
+                if is_causal and j == i:
+                    mask = torch.tril(torch.ones((*batch_dims, TILE_SIZE, TILE_SIZE), device=q.device, dtype=torch.bool))
+                    tile_scores = torch.where(mask, input=tile_scores, other=-torch.inf)
+                
                 tile_maxes = torch.max(tile_scores, dim=-1, keepdim=True).values
                 new_maxes = torch.maximum(tile_row_maxes, tile_maxes)
                 # pdb.set_trace()
@@ -60,27 +62,33 @@ class PyFlashAttention(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, log_sum_exp, outputs)
 
         ctx.key_dim = d_k
+        ctx.is_causal = is_causal
         return outputs
 
 
     @staticmethod
     def backward(ctx, grad_output):
         q, k, v, log_sum_exp, output = ctx.saved_tensors
-        compiled_backwards = torch.compile(flash_backwards_pytorch)
-        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim)
+        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim, is_causal=ctx.is_causal)
 
 
-def flash_backwards_pytorch(q, k, v, log_sum_exp, output, grad_output, key_dim):
+def flash_backwards_pytorch(q, k, v, log_sum_exp, output, grad_output, key_dim, is_causal=False):
     precompute_d = torch.sum(output * grad_output, dim=-1, keepdim=True)
     scores = einsum(q, k, '... nq d, ... nk d -> ... nq nk') / math.sqrt(key_dim)
+    *batch_dims, n_q, n_k = scores.shape
+    if is_causal:
+        mask = torch.tril(torch.ones((*batch_dims, n_q, n_k), device=q.device, dtype=torch.bool))
+        scores = torch.where(mask, input=scores, other=-torch.inf)
     scaled_scores = torch.exp(scores - rearrange(log_sum_exp, '... nq -> ... nq 1'))
     d_V = einsum(scaled_scores, grad_output, '... nq nk, ... nq d -> ... nk d')
     d_scaled_scores = einsum(grad_output, v, '... nq d, ... nk d -> ... nq nk') 
 
-    d_scores = scores * (d_scaled_scores - precompute_d)
+    d_scores = scaled_scores * (d_scaled_scores - precompute_d)
     d_Q = einsum(d_scores, k, '... nq nk, ... nk d -> ... nq d') / math.sqrt(key_dim)
     d_K = einsum(d_scores, q, '... nq nk, ... nq d -> ... nk d') / math.sqrt(key_dim)
-    return d_Q, d_K, d_V
+    return d_Q, d_K, d_V, None
+
+compiled_backwards = torch.compile(flash_backwards_pytorch)
 
 
 class TritonFlashAttention(torch.autograd.Function):
@@ -226,3 +234,8 @@ def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
 
     log_sum_exp = tl.log(tile_row_sum_exp) + tile_row_maxes
     tl.store(L_block_ptr, log_sum_exp)
+
+
+@triton.jit
+def flash_bck_kernel():
+    pass
