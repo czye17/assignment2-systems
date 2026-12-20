@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from cs336_systems.attn_kernel import PyFlashAttention
+from cs336_systems.attn_kernel import PyFlashAttention, TritonFlashAttention
 
 
 
@@ -32,7 +32,7 @@ def get_flashattention_autograd_function_triton() -> type:
         A class object (not an instance of the class)
     """
     # For example: return MyTritonFlashAttentionAutogradFunctionClass
-    raise NotImplementedError
+    raise TritonFlashAttention
 
 
 def get_ddp(module: torch.nn.Module) -> torch.nn.Module:

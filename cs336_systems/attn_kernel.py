@@ -58,12 +58,29 @@ class PyFlashAttention(torch.autograd.Function):
         # pdb.set_trace()
         log_sum_exp = rearrange(log_sum_exp, '... s 1 -> ... s')
         ctx.save_for_backward(q, k, v, log_sum_exp, outputs)
+
+        ctx.key_dim = d_k
         return outputs
 
 
     @staticmethod
     def backward(ctx, grad_output):
-        raise NotImplementedError
+        q, k, v, log_sum_exp, output = ctx.saved_tensors
+        compiled_backwards = torch.compile(flash_backwards_pytorch)
+        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim)
+
+
+def flash_backwards_pytorch(q, k, v, log_sum_exp, output, grad_output, key_dim):
+    precompute_d = torch.sum(output * grad_output, dim=-1, keepdim=True)
+    scores = einsum(q, k, '... nq d, ... nk d -> ... nq nk') / math.sqrt(key_dim)
+    scaled_scores = torch.exp(scores - rearrange(log_sum_exp, '... nq -> ... nq 1'))
+    d_V = einsum(scaled_scores, grad_output, '... nq nk, ... nq d -> ... nk d')
+    d_scaled_scores = einsum(grad_output, v, '... nq d, ... nk d -> ... nq nk') 
+
+    d_scores = scores * (d_scaled_scores - precompute_d)
+    d_Q = einsum(d_scores, k, '... nq nk, ... nk d -> ... nq d') / math.sqrt(key_dim)
+    d_K = einsum(d_scores, q, '... nq nk, ... nq d -> ... nk d') / math.sqrt(key_dim)
+    return d_Q, d_K, d_V
 
 
 class TritonFlashAttention(torch.autograd.Function):
@@ -97,12 +114,15 @@ class TritonFlashAttention(torch.autograd.Function):
 
         ctx.save_for_backward(q, k, v, log_sum_exp, out)
         ctx.is_causal = is_causal
+        ctx.key_dim = D
         return out.view(input_shape)
 
 
     @staticmethod
     def backward(ctx, grad_output):
-        raise NotImplementedError
+        q, k, v, log_sum_exp, output = ctx.saved_tensors
+        compiled_backwards = torch.compile(flash_backwards_pytorch)
+        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim)
 
 
 @triton.jit
