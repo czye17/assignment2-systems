@@ -62,7 +62,7 @@ class PyFlashAttention(torch.autograd.Function):
 
 
     @staticmethod
-    def backward():
+    def backward(ctx, grad_output):
         raise NotImplementedError
 
 
@@ -81,8 +81,8 @@ class TritonFlashAttention(torch.autograd.Function):
         assert N_QUERIES % TILE_SIZE == 0, 'TILE_SIZE divides N_QUERIES'
         assert N_KEYS % TILE_SIZE == 0, 'TILE_SIZE divides N_KEYS'
 
-        out = torch.empty((BATCH_DIM, N_QUERIES, D), device=device)
-        log_sum_exp = torch.empty((BATCH_DIM, N_QUERIES), device=device)
+        out = torch.empty((BATCH_DIM, N_QUERIES, D), device=device, dtype=q.dtype)
+        log_sum_exp = torch.empty((BATCH_DIM, N_QUERIES), device=device, dtype=torch.float32)
 
         flash_fwd_kernel[(triton.cdiv(N_QUERIES, TILE_SIZE), BATCH_DIM)](
             q, k, v, out, log_sum_exp,
@@ -91,16 +91,17 @@ class TritonFlashAttention(torch.autograd.Function):
             v.stride(0), v.stride(1), v.stride(2),
             out.stride(0), out.stride(1), out.stride(2),
             log_sum_exp.stride(0), log_sum_exp.stride(1),
-            N_QUERIES, N_KEYS, 1/tl.sqrt(D), D,
-            TILE_SIZE, TILE_SIZE
+            N_QUERIES, N_KEYS, math.sqrt(D), D,
+            TILE_SIZE, TILE_SIZE, is_causal
         )
 
         ctx.save_for_backward(q, k, v, log_sum_exp, out)
-        return out.view(input_shape[:-2])
+        ctx.is_causal = is_causal
+        return out.view(input_shape)
 
 
     @staticmethod
-    def backward():
+    def backward(ctx, grad_output):
         raise NotImplementedError
 
 
@@ -112,8 +113,8 @@ def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
                      stride_ob, stride_oq, stride_od,
                      stride_lb, stride_lq,
                      N_QUERIES, N_KEYS, scale, D: tl.constexpr,
-                     Q_TILE_SIZE: tl.constexpr,
-                     K_TILE_SIZE: tl.constexpr):
+                     Q_TILE_SIZE: tl.constexpr, K_TILE_SIZE: tl.constexpr,
+                     is_causal: tl.constexpr):
         
     # Program indices
     query_tile_index = tl.program_id(0)
@@ -159,11 +160,11 @@ def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
 
     L_block_ptr = tl.make_block_ptr(
         L_ptr + batch_index * stride_lb,
-        shape=(N_QUERIES),
-        strides=(stride_lq),
-        offsets=(query_tile_index * Q_TILE_SIZE),
-        block_shape=(Q_TILE_SIZE),
-        order=(0),
+        shape=(N_QUERIES,),
+        strides=(stride_lq,),
+        offsets=(query_tile_index * Q_TILE_SIZE,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
     )
 
     tile_row_maxes = tl.full((Q_TILE_SIZE,), float("-inf"), dtype=tl.float32)
@@ -171,25 +172,34 @@ def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
     tile_row_sum_exp_v = tl.full((Q_TILE_SIZE, D), 0, dtype=tl.float32)
 
     q_tile = tl.load(Q_block_ptr)
+    if is_causal:
+        q_indices = tl.arange(0, Q_TILE_SIZE) + query_tile_index * Q_TILE_SIZE
+        k_indices = tl.arange(0, K_TILE_SIZE)
 
     for i in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
+        
         k_tile = tl.load(K_block_ptr)
         tile_scores = tl.dot(q_tile, tl.trans(k_tile)) / scale
+        if is_causal:
+            # mask OUT if q < k (equivalently q - k < 0)
+            tile_mask = tl.minimum(q_indices[:,None] - k_indices[None,:], 0)
+            tile_scores = tile_scores + tile_mask * 1e6
         tile_maxes = tl.max(tile_scores, axis=1)
         new_maxes = tl.maximum(tile_row_maxes, tile_maxes)
 
         tile_exp = tl.exp(tile_scores - new_maxes[:,None])
         tile_row_sum_exp = tile_row_sum_exp * tl.exp(tile_row_maxes - new_maxes) 
-        tile_row_sum_exp = tile_row_sum_exp + tile_exp
+        tile_row_sum_exp = tile_row_sum_exp + tl.sum(tile_exp, axis=1)
 
         v_tile = tl.load(V_block_ptr)
         tile_row_sum_exp_v = tile_row_sum_exp_v * (tl.exp(tile_row_maxes - new_maxes)[:,None]) 
-        tile_row_sum_exp_v = tl.dot(tile_exp.to(v_tile.dtype), tl.trans(v_tile), acc=tile_row_sum_exp_v)
+        tile_row_sum_exp_v = tl.dot(tile_exp.to(v_tile.dtype), v_tile, acc=tile_row_sum_exp_v)
 
         tile_row_maxes = new_maxes
+        if is_causal: k_indices = k_indices + K_TILE_SIZE
 
-        K_block_ptr.advance((K_TILE_SIZE, 0))
-        V_block_ptr.advance((K_TILE_SIZE, 0))
+        K_block_ptr = K_block_ptr.advance((K_TILE_SIZE, 0))
+        V_block_ptr = V_block_ptr.advance((K_TILE_SIZE, 0))
 
     output = (tile_row_sum_exp_v / tile_row_sum_exp[:,None]).to(q_tile.dtype)
     tl.store(O_block_ptr, output)
