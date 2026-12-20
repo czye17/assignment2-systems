@@ -129,8 +129,7 @@ class TritonFlashAttention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         q, k, v, log_sum_exp, output = ctx.saved_tensors
-        compiled_backwards = torch.compile(flash_backwards_pytorch)
-        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim)
+        return compiled_backwards(q, k, v, log_sum_exp, output, grad_output, ctx.key_dim, ctx.is_causal)
 
 
 @triton.jit
