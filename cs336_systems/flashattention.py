@@ -15,7 +15,6 @@ from cs336_systems.bench_attention import cuda_if_available
 
 TILE_SIZE = 16
 
-# TODO: Fix Bugs in FlashAttention backwards kernel and implement Query kernel.
 
 class PyFlashAttention(torch.autograd.Function):
     @staticmethod
@@ -547,13 +546,12 @@ def scaled_dot_product_attention(
     V: Float[Tensor, " ... keys    d_v"],
     is_causal: Bool = False
 ) -> Float[Tensor, " ... queries d_v"]:
-    d_k = K.shape[-1]
     *batch_dims, n_q, d_k = Q.shape
     n_k = K.shape[-2]
     attention_scores = einsum(Q, K, "... query d_k, ... key d_k -> ... query key") / math.sqrt(d_k)
 
     if is_causal:
-        mask = mask = torch.tril(torch.ones((*batch_dims, n_q, n_k), device=Q.device, dtype=torch.bool))
+        mask = torch.tril(torch.ones((*batch_dims, n_q, n_k), device=Q.device, dtype=torch.bool))
         attention_scores = torch.where(mask, attention_scores, float("-inf"))
 
     attention_weights = softmax(attention_scores, dim=-1)  # Softmax over the key dimension
@@ -568,7 +566,7 @@ def get_random_inputs(context_length, model_dim, batch_size=1, device=None, dtyp
 
 def main():
     device = cuda_if_available()
-    output_path = '/czye/cs336/ass2/flash/triton_fwd_flash_bench.json'
+    output_path = '/czye/cs336/ass2/flash/triton_flash_bench.json'
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     output_dict = {'device': torch.cuda.get_device_name()}
