@@ -80,19 +80,24 @@ class PyFlashAttention(torch.autograd.Function):
 
 
 def flash_backwards_pytorch(q, k, v, log_sum_exp, output, grad_output, key_dim, is_causal=False):
-    precompute_d = torch.sum(output * grad_output, dim=-1, keepdim=True)
+    high_p = log_sum_exp.dtype
+    low_p = q.dtype
+    
+    precompute_d = torch.sum(output.to(high_p) * grad_output.to(high_p), dim=-1, keepdim=True)
     scores = einsum(q, k, '... nq d, ... nk d -> ... nq nk') / math.sqrt(key_dim)
     *batch_dims, n_q, n_k = scores.shape
     if is_causal:
         mask = torch.tril(torch.ones((*batch_dims, n_q, n_k), device=q.device, dtype=torch.bool))
         scores = torch.where(mask, input=scores, other=-torch.inf)
-    scaled_scores = torch.exp(scores - rearrange(log_sum_exp, '... nq -> ... nq 1'))
-    d_V = einsum(scaled_scores, grad_output, '... nq nk, ... nq d -> ... nk d')
+    
+    scaled_scores = torch.exp(scores.to(high_p) - rearrange(log_sum_exp, '... nq -> ... nq 1'))
+    d_V = einsum(scaled_scores.to(low_p), grad_output, '... nq nk, ... nq d -> ... nk d')
     d_scaled_scores = einsum(grad_output, v, '... nq d, ... nk d -> ... nq nk') 
 
-    d_scores = scaled_scores * (d_scaled_scores - precompute_d)
-    d_Q = einsum(d_scores, k, '... nq nk, ... nk d -> ... nq d') / math.sqrt(key_dim)
-    d_K = einsum(d_scores, q, '... nq nk, ... nq d -> ... nk d') / math.sqrt(key_dim)
+    d_scores = scaled_scores * (d_scaled_scores.to(high_p) - precompute_d)
+    d_Q = einsum(d_scores.to(low_p), k, '... nq nk, ... nk d -> ... nq d') / math.sqrt(key_dim)
+    d_K = einsum(d_scores.to(low_p), q, '... nq nk, ... nq d -> ... nk d') / math.sqrt(key_dim)
+
     return d_Q, d_K, d_V, None
 
 compiled_backwards = torch.compile(flash_backwards_pytorch)
@@ -130,6 +135,7 @@ class TritonFlashAttention(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, log_sum_exp, out)
         ctx.is_causal = is_causal
         ctx.key_dim = D
+        ctx.input_shape = input_shape
         return out.view(input_shape)
 
 
@@ -266,9 +272,9 @@ def scaled_dot_product_attention(
     return einsum(attention_weights, V, "... query key, ... key d_v ->  ... query d_v")
 
 
-def get_random_inputs(context_length, model_dim, batch_size=8, device=None, dtype=None, requires_grad=True):
+def get_random_inputs(context_length, model_dim, batch_size=1, device=None, dtype=None, requires_grad=True):
     device = cuda_if_available() if device is None else device
-    return torch.randn((batch_size, context_length, model_dim), device=device, dtype=None, requires_grad=requires_grad)
+    return torch.randn((batch_size, context_length, model_dim), device=device, dtype=dtype, requires_grad=requires_grad)
 
 
 def main():
@@ -276,16 +282,38 @@ def main():
     output_path = '/czye/cs336/ass2/flash/triton_fwd_flash_bench.json'
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    output_dict = {}
+    output_dict = {'device': torch.cuda.get_device_name()}
     for s in range(7, 17):
         seq_len = 2 ** s
         for d in range(4, 8):
             embed_dim = 2 ** d
             for dtype in [torch.bfloat16, torch.float32]:
-                fwd_time, fwd_pytorch_time, fwd_triton_time = profile_forward(seq_len, embed_dim, dtype, device)
-                bck, bck_pytorch, bck_triton, full, full_pytorch, full_triton = profile_backward(seq_len, embed_dim, dtype, device)
+                torch._dynamo.reset()
+                pytorch_attn = torch.compile(scaled_dot_product_attention, dynamic=False)
+                
+                q = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
+                k = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
+                v = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
 
-                output_dict = {
+                fwd_time = attn_fwd_helper(q, k, v, scaled_dot_product_attention)
+                fwd_pytorch_time = attn_fwd_helper(q, k, v, pytorch_attn)
+                fwd_triton_time = attn_fwd_helper(q, k, v, TritonFlashAttention.apply)
+
+                q = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
+                k = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
+                v = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
+                grad = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
+
+                bck = attn_back_helper(q, k, v, grad, scaled_dot_product_attention)
+                full = attn_full_helper(q, k, v, grad, scaled_dot_product_attention)
+                
+                bck_pytorch = attn_back_helper(q, k, v, grad, pytorch_attn)
+                full_pytorch = attn_full_helper(q, k, v, grad, pytorch_attn)
+            
+                bck_triton = attn_back_helper(q, k, v, grad, TritonFlashAttention.apply)
+                full_triton = attn_full_helper(q, k, v, grad, TritonFlashAttention.apply)
+
+                output_dict[str((seq_len, embed_dim, dtype))] = {
                     'fwd_naive_time': fwd_time,
                     'fwd_pytorch_time': fwd_pytorch_time, 
                     'fwd_triton_time': fwd_triton_time,
@@ -301,94 +329,38 @@ def main():
                     json.dump(output_dict, f)
 
 
-def profile_forward(seq_len, embed_dim, dtype, device):
-    q = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
-    k = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
-    v = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype, requires_grad=False)
-
+def attn_fwd_helper(q, k, v, attn_fn):
+    torch.cuda.empty_cache()
     try:
-        attn_fwd = lambda: scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn_fwd = lambda: attn_fn(q, k, v, True)
         fwd_time = triton.testing.do_bench(attn_fwd)
     except torch.cuda.OutOfMemoryError:
         fwd_time = None
+    return fwd_time
 
-    torch._dynamo.reset()
+
+def attn_back_helper(q, k, v, grad, attn_fn):
+    torch.cuda.empty_cache()
     try:
-        pytorch_attn = torch.compile(scaled_dot_product_attention, dynamic=False)
-        pytorch_attn_fwd = lambda: pytorch_attn(q, k, v, is_causal=True)
-        fwd_pytorch_time = triton.testing.do_bench(pytorch_attn_fwd)
-    except torch.cuda.OutOfMemoryError:
-        fwd_pytorch_time = None
-
-    try: 
-        triton_attn_fwd = lambda: TritonFlashAttention.apply(q, k, v, is_causal=True)
-        fwd_triton_time = triton.testing.do_bench(triton_attn_fwd)
-    except torch.cuda.OutOfMemoryError:
-        fwd_triton_time = None
-
-    return fwd_time, fwd_pytorch_time, fwd_triton_time
-
-
-def profile_backward(seq_len, embed_dim, dtype, device):
-    q = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
-    k = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
-    v = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
-
-    grad_output = get_random_inputs(seq_len, embed_dim, device=device, dtype=dtype)
-
-    try:
-        attn_out = scaled_dot_product_attention(q, k, v, is_causal=True)
-        loss = attn_out.sum()
-        attn_bck = lambda: loss.backward()
-        bck_time = triton.testing.do_bench(attn_bck)
+        out = attn_fn(q, k, v, True)
+        attn_bck = lambda: out.backward(grad, retain_graph=True)
+        bck_time = triton.testing.do_bench(attn_bck, grad_to_none=[q, k, v])
     except torch.cuda.OutOfMemoryError:
         bck_time = None
+    return bck_time
+    
 
+def attn_full_helper(q, k, v, grad, attn_fn):
+    torch.cuda.empty_cache()
     try:
-        def attn_full():
-            out = scaled_dot_product_attention(q, k, v, is_causal=True)
-            loss = out.sum()
-            loss.backward()
-        full_time = triton.testing.do_bench(attn_full)
+        def full_pass():
+            out = attn_fn(q, k, v, True)
+            out.backward(grad)
+        full_time = triton.testing.do_bench(full_pass, grad_to_none=[q, k, v])
     except torch.cuda.OutOfMemoryError:
         full_time = None
-
-    torch._dynamo.reset()
-    pytorch_attn = torch.compile(scaled_dot_product_attention, dynamic=False)
-    try:
-        pytorch_out = pytorch_attn(q, k, v, is_causal=True)
-        loss = pytorch_out.sum()
-        pytorch_attn_bck = lambda: loss.backward()
-        bck_pytorch_time = triton.testing.do_bench(pytorch_attn_bck)
-    except torch.cuda.OutOfMemoryError:
-        bck_pytorch_time = None
-
-    try:
-        def pytorch_full():
-            out = pytorch_attn(q, k, v, is_causal=True)
-            loss = out.sum()
-            loss.backward()
-        full_pytorch_time = triton.testing.do_bench(pytorch_full)
-    except torch.cuda.OutOfMemoryError:
-        full_pytorch_time = None
-    
-    try: 
-        triton_output = TritonFlashAttention.apply(q, k, v, is_causal=True)
-        triton_attn_bck = lambda: triton_output.backward(grad_output)
-        bck_triton_time = triton.testing.do_bench(triton_attn_bck)
-    except torch.cuda.OutOfMemoryError:
-        bck_triton_time
-
-    try: 
-        def triton_full():
-            output = TritonFlashAttention.apply(q, k, v, is_causal=True)
-            output.backward(grad_output)
-        full_triton_time = triton.testing.do_bench(triton_full)
-    except torch.cuda.OutOfMemoryError:
-        full_triton_time = None
-
-    return bck_time, bck_pytorch_time, bck_triton_time, full_time, full_pytorch_time, full_triton_time
-
+    return full_time
+        
 
 if __name__ == '__main__':
     main()
