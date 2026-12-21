@@ -5,9 +5,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from statistics import mean
+
 WARMUP = 5
 ITERS = 10
 OUTPUT_PATH = '/czye/cs336/ass2/parallel/all_reduce.json'
+# OUTPUT_PATH = 'outputs/all_reduce_local.json'
 
 def nccl_if_available():
     if torch.cuda.is_available():
@@ -35,7 +38,7 @@ def distributed_demo(rank, world_size, vector_size, size_str):
     for i in range(WARMUP):
         dist.all_reduce(data)
 
-    times = torch.zeros((ITERS,), device=device)
+    sum_times = 0
     for i in range(ITERS):
         if device == f'cuda:{rank}': torch.cuda.synchronize()
         start_time = timeit.default_timer()
@@ -44,19 +47,28 @@ def distributed_demo(rank, world_size, vector_size, size_str):
         # print(f"rank {rank} data (after all-reduce): {data}")
         if device == f'cuda:{rank}': torch.cuda.synchronize()
         elapsed_time = timeit.default_timer() - start_time
-        times[i] = elapsed_time
+        sum_times += elapsed_time
 
-    average_time = torch.mean(times)
+    average_time = sum_times / ITERS
     output_list = [0 for i in range(world_size)]
     # dist.all_gather_object(output_list, average_time)
     if rank == 0:
         dist.gather_object(average_time, object_gather_list=output_list)
         print(f'rank {rank}: elapsed_times {output_list}')
-        with open(OUTPUT_PATH, 'rw') as f:
-            output_obj = json.load(f)
-            output_obj[str((world_size, size_str))] = {
-                'elapsed': output_list
+        result = {
+            'mean': mean(output_list),
+            'max': max(output_list)
+        }
+
+        if os.path.exists(OUTPUT_PATH):
+            with open(OUTPUT_PATH, 'r') as f:
+                output_obj = json.load(f)
+                output_obj[str((world_size, size_str))] = result
+        else:
+            output_obj = {
+                str((world_size, size_str)): result
             }
+        with open(OUTPUT_PATH, 'w') as f:
             json.dump(output_obj, f)
     else:
         dist.gather_object(average_time)
@@ -68,7 +80,6 @@ def main():
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     for world_size in [2, 4, 6]:
         for data_size_mb in [1, 10, 100, 1000]:
-        # for data_size_mb in [1]:
             vector_size = int((data_size_mb * 1e6) // 4) # length of float32 array
             mp.spawn(fn=distributed_demo, args=(world_size, vector_size, data_size_mb), nprocs=world_size, join=True)
             
