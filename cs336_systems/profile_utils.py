@@ -2,6 +2,7 @@ import os
 import pdb
 import json
 import shlex
+import torch
 import pandas as pd
 
 from statistics import mean
@@ -49,7 +50,9 @@ def build_tables(path='outputs/nsys'):
     # kernel_pct(model_sizes, contexts, dataframes)
     # softmax_pct(model_sizes, contexts, dataframes)
     # mixed_precision_timing(model_sizes, contexts)
-    peak_memory(contexts)
+    # peak_memory(contexts)
+    # model_compile(benchmarks, model_sizes, contexts)
+    attn_kernel()
 
 
 def forward_pass_timing(model_sizes, contexts, dataframes, path):
@@ -183,6 +186,56 @@ def softmax_pct(model_sizes, contexts, dataframes):
             total_mm = out_mm_time + score_mm_time
             
             print(f'| {size} | {ctx} | {softmax_time:.2f} | {score_mm_time:.2f} | {out_mm_time:.2f} | {total_mm:.2f} |')
+    print()
+
+
+def model_compile(benchmarks, model_sizes, contexts):
+    compile_dir = 'outputs/compile'
+
+    print(f'| Bench | Model Size | Context Length | Eager | Compiled | Speedup (%) |')
+    print(f'| :--- | :--- | :--- | ---: | ---: | ---: |')
+    for bench in benchmarks:
+        for size in model_sizes:
+            for ctx in contexts:
+                label=f'{bench}_{size}_ctx{ctx}'
+                with open(f'{compile_dir}/{label}_compile.json', 'r') as cf:
+                    obj = json.load(cf)
+                    compile_time = mean(obj['times'])
+                with open(f'{compile_dir}/{label}_eager.json', 'r') as ef:
+                    obj = json.load(ef)
+                    eager_time = mean(obj['times'])
+
+                print(f'| {bench} | {size} | {ctx} | {eager_time:.2f} | {compile_time:.2f} | {eager_time/compile_time*100 - 100:.2f} % |')
+    print()
+
+
+def attn_kernel():
+    print(f'| Context Length | Model Size | Bench | Naive | Compiled | Triton | Compiled Speedup | Triton Speedup |')
+    print(f'| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |')
+    with open('outputs/flash/triton_flash_bench.json', 'r') as f:
+        output_obj = json.load(f)
+
+    for s in range(7, 17):
+        seq_len = 2 ** s
+        for d in range(4, 8):
+            embed_dim = 2 ** d
+            for dtype in [torch.bfloat16, torch.float32]:
+                label=str((seq_len, embed_dim, dtype))
+                result = output_obj[label]
+
+                for bench in ['fwd', 'bck', 'full']:
+                    naive = result[f'{bench}_naive_time']
+                    pytorch = result[f'{bench}_pytorch_time']
+                    triton = result[f'{bench}_triton_time']
+
+                    naive_str = '' if naive is None else f'{naive:.2f}'
+                    pytorch_str = '' if pytorch is None else f'{pytorch:.2f}'
+                    triton_str = '' if triton is None else f'{triton:.2f}'
+
+                    pytorch_speedup = '' if naive is None else f'{naive / pytorch:.2f} x'
+                    triton_speedup = '' if naive is None else f'{naive / triton:.2f} x'
+
+                    print(f'| {seq_len} | {embed_dim} | {bench} | {naive_str} | {pytorch_str} | {triton_str} | {pytorch_speedup} | {triton_speedup}')
     print()
 
 
