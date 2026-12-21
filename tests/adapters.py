@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from cs336_systems.attn_kernel import PyFlashAttention, TritonFlashAttention
+from cs336_systems.flashattention import PyFlashAttention, TritonFlashAttention
 
 
 
