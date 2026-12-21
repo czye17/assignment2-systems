@@ -155,7 +155,7 @@ def flash_fwd_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
                      N_QUERIES, N_KEYS, scale, D: tl.constexpr,
                      Q_TILE_SIZE: tl.constexpr, K_TILE_SIZE: tl.constexpr,
                      is_causal: tl.constexpr):
-        
+
     # Program indices
     query_tile_index = tl.program_id(0)
     batch_index = tl.program_id(1)
