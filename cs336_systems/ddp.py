@@ -1,13 +1,10 @@
 import os
-import json
-import timeit
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
 from statistics import mean
-from cs336_systems.toy_model import ToyModel
 from cs336_basics.optimizer import AdamW
 
 
@@ -50,21 +47,54 @@ class DDP(nn.Module):
 
     def finish_gradient_synchronization(self):
         # rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
         for p in self.module.parameters():
-            # print(f'[before reduce] rank {rank} param: {p.grad.data}')
-            dist.all_reduce(p.grad.data)
-            # print(f'[after reduce] rank {rank} param: {p.grad.data}')
+            if p.requires_grad and p.grad is not None:
+                # print(f'[before reduce] rank {rank} param: {p.grad.data}')
+                dist.all_reduce(p.grad)
+                # dist.barrier()
+                p.grad /= world_size
+                # print(f'[after reduce] rank {rank} param: {p.grad.data}')
+
+
+
+class _FC2(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(10, 50, bias=True)
+        self.fc.bias.requires_grad = False
+
+    def forward(self, x):
+        x = self.fc(x)
+        return x
+
+
+class ToyModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(10, 10, bias=False)
+        self.fc2 = _FC2()
+        self.fc3 = nn.Linear(50, 10, bias=False)
+        self.relu = nn.ReLU()
+        self.no_grad_fixed_param = nn.Parameter(torch.tensor([2.0, 2.0]), requires_grad=False)
+
+    def forward(self, x):
+        x = self.relu(self.fc1(x))
+        x = self.relu(self.fc2(x))
+        x = self.fc3(x)
+        return x
 
 
 def ddp_local(rank, world_size):
     setup(rank, world_size)
     device = cuda_if_available(rank)
 
-    model = ToyModel(10, 10).to(device=device)
+    model = ToyModel().to(device=device)
     ddp_model = DDP(model)
     optim = AdamW(ddp_model.parameters())
 
-    x = torch.rand((4, 10))
+    x = torch.rand((4, 10), device=device)
 
     optim.zero_grad()
     out = ddp_model(x)
