@@ -14,7 +14,7 @@ from cs336_basics.nn_utils import cross_entropy
 from cs336_systems.bench_model import MODEL_PARAM_DICT
 
 
-LOCAL = False
+LOCAL = True
 if LOCAL:
     VOCAB_SIZE = 100
     SEQ_LEN = 32
@@ -52,7 +52,7 @@ def setup(rank, world_size):
     dist.init_process_group(nccl_if_available(), rank=rank, world_size=world_size)
 
 
-class DDP(nn.Module):
+class DDPNaive(nn.Module):
     def __init__(self, model):
         super().__init__()
         self.module = model
@@ -133,6 +133,37 @@ class DDPFlat(nn.Module):
             return comm_time
 
 
+class DDP(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.module = model
+        self.ddp_type = 'overlap'
+        self.handle_list = []
+
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+                if param.requires_grad:
+                    param.register_post_accumulate_grad_hook(self.ddp_grad_hook)
+
+
+    def ddp_grad_hook(self, p):
+        world_size = dist.get_world_size()
+        p.grad /= world_size
+        handle  = dist.all_reduce(p.grad, async_op=True)
+        self.handle_list.append(handle)
+
+
+    def forward(self, x):
+        return self.module(x)   
+
+
+    def finish_gradient_synchronization(self, benchmark=False):        
+        for h in self.handle_list:
+            h.wait()
+        self.handle_list = []
+
+
 class _FC2(nn.Module):
     def __init__(self):
         super().__init__()
@@ -186,8 +217,10 @@ def bench_ddp(rank, world_size, ddp_class):
 
     model, optim = get_model_optim(device)
     ddp_model = ddp_class(model)
+    if ddp_model.ddp_type == 'overlap':
+        print(f'WARNING: DDP with asynchronous hooks does not support individual communication benchmarking!')
     times = []
-    comm_pcts = []
+    comm_pcts = None if ddp_model.ddp_type == 'overlap' else []
 
     dataset =  np.random.randint(0, VOCAB_SIZE, BATCH_SIZE * SEQ_LEN * 2)
     x, y = get_batch(dataset, BATCH_SIZE, SEQ_LEN, device)
@@ -198,7 +231,7 @@ def bench_ddp(rank, world_size, ddp_class):
     for i in range(BENCH_ITER):
         elapsed, comm = train_one_step(ddp_model, x, y, optim, device, benchmark=True)
         times.append(elapsed)
-        comm_pcts.append(comm / elapsed)
+        if comm is not None: comm_pcts.append(comm / elapsed)
 
     result =  {'type': ddp_model.ddp_type,
                'rank': rank,
@@ -219,6 +252,7 @@ def bench_ddp(rank, world_size, ddp_class):
 
 
 def train_one_step(ddp_model, x, y, optim, device, benchmark=True):
+    bench_comm = benchmark and (ddp_model.ddp_type != 'overlap')
     if device.startswith('cuda'): torch.cuda.synchronize()
     if benchmark: start_time = timeit.default_timer()
 
@@ -226,7 +260,7 @@ def train_one_step(ddp_model, x, y, optim, device, benchmark=True):
     out = ddp_model(x)
     loss = cross_entropy(out, y)
     loss.backward()
-    comm_time = ddp_model.finish_gradient_synchronization(benchmark=benchmark)
+    comm_time = ddp_model.finish_gradient_synchronization(benchmark=bench_comm)
     optim.step()
 
     if device.startswith('cuda'): torch.cuda.synchronize()
@@ -254,8 +288,9 @@ def get_model_optim(device):
 
 def main():
     world_size = 2
-    mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
     mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
 
 
 if __name__ == '__main__':
