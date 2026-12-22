@@ -38,10 +38,11 @@ class ShardedOptimizer(torch.optim.Optimizer):
         self.rank_sizes = torch.zeros((world_size, ), dtype=torch.int64)
         self.param_to_rank = {}
         self.local_groups = []
-        self.optim = optimizer_cls([], **kwargs)
+        self.is_constructed = False
 
         super().__init__(params, kwargs)
-
+        self.optim = optimizer_cls(self.local_groups, **kwargs)
+        self.is_constructed = True
 
     def step(self, closure=None, **kwargs):
         val = self.optim.step(closure, **kwargs)
@@ -69,7 +70,8 @@ class ShardedOptimizer(torch.optim.Optimizer):
         local_group = dict(param_group)
         local_group['params'] = grp_local_params
         self.local_groups.append(local_group)
-        self.optim.add_param_group(local_group)
+        if self.is_constructed:
+            self.optim.add_param_group(local_group)
 
 
 def nccl_if_available():
