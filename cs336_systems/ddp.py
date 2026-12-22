@@ -14,7 +14,7 @@ from cs336_basics.nn_utils import cross_entropy
 from cs336_systems.bench_model import MODEL_PARAM_DICT
 
 
-LOCAL = True
+LOCAL = False
 if LOCAL:
     VOCAB_SIZE = 100
     SEQ_LEN = 32

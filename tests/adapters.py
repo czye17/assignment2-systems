@@ -4,6 +4,7 @@ import torch
 
 from cs336_systems.flashattention import PyFlashAttention, TritonFlashAttention
 from cs336_systems.ddp import DDPNaive, DDPFlat, DDP
+from cs336_systems.optim_shard import ShardedOptimizer
 
 
 def get_flashattention_autograd_function_pytorch() -> type:
@@ -135,4 +136,4 @@ def get_sharded_optimizer(params, optimizer_cls: type[torch.optim.Optimizer], **
     Returns:
         Instance of sharded optimizer.
     """
-    raise NotImplementedError
+    return ShardedOptimizer(params, optimizer_cls, **kwargs)
