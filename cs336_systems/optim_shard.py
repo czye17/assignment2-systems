@@ -12,6 +12,7 @@ from cs336_basics.model import BasicsTransformerLM
 from cs336_basics.data import get_batch
 from cs336_basics.nn_utils import cross_entropy
 from cs336_systems.bench_model import MODEL_PARAM_DICT
+from cs336_systems.ddp import DDP
 
 
 LOCAL = not torch.cuda.is_available()
@@ -37,19 +38,21 @@ class ShardedOptimizer(torch.optim.Optimizer):
         self.rank_sizes = torch.zeros((world_size, ), dtype=torch.int64)
         self.param_to_rank = {}
         self.local_groups = []
-        super().__init__(params, kwargs)
+        self.optim = optimizer_cls([], **kwargs)
 
-        self.optim = optimizer_cls(self.local_groups, **kwargs)
+        super().__init__(params, kwargs)
 
 
     def step(self, closure=None, **kwargs):
-        self.optim.step(closure, **kwargs)
+        val = self.optim.step(closure, **kwargs)
 
         for p_grp in self.param_groups:
             for p in p_grp['params']:
                 true_rank = self.param_to_rank[p]
                 with torch.no_grad():
                     dist.broadcast(p, src=true_rank)
+
+        return val
 
 
     def add_param_group(self, param_group): 
@@ -58,7 +61,7 @@ class ShardedOptimizer(torch.optim.Optimizer):
         rank = dist.get_rank()
         grp_local_params = []
         for p in param_group['params']:
-            min_rank = torch.argmin(self.rank_sizes)
+            min_rank = torch.argmin(self.rank_sizes).item()
             self.rank_sizes[min_rank] += p.numel()
             self.param_to_rank[p] = min_rank
             if min_rank == rank:
@@ -66,6 +69,7 @@ class ShardedOptimizer(torch.optim.Optimizer):
         local_group = dict(param_group)
         local_group['params'] = grp_local_params
         self.local_groups.append(local_group)
+        self.optim.add_param_group(local_group)
 
 
 def nccl_if_available():
@@ -96,6 +100,13 @@ def get_max_memory():
         return None
 
 
+def get_memory():
+    if torch.cuda.is_available():
+        return torch.cuda.memory_allocated()
+    else:
+        return None
+
+
 def reset_peak_memory():
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
@@ -104,11 +115,10 @@ def reset_peak_memory():
 def bench_shard_opt_mem(rank, world_size, shard_opt):
     setup(rank, world_size)
     device = cuda_if_available(rank)
-    reset_peak_memory()
 
     model, optim = get_model_optim(device, shard_opt)
-    model_mem = get_max_memory()
-    reset_peak_memory()
+    model_mem_max = get_max_memory()
+    model_mem = get_memory()
 
     dataset =  np.random.randint(0, VOCAB_SIZE, BATCH_SIZE * SEQ_LEN * 2)
     x, y = get_batch(dataset, BATCH_SIZE, SEQ_LEN, device)
@@ -117,17 +127,19 @@ def bench_shard_opt_mem(rank, world_size, shard_opt):
     out = model(x)
     loss = cross_entropy(out, y)
     loss.backward()
+    model.finish_gradient_synchronization()
 
-    before_optim = get_max_memory()
-    reset_peak_memory()
+    before_optim_max = get_max_memory()
+    before_optim = get_memory()
     optim.step()
-    after_optim = get_max_memory()
+    after_optim_max = get_max_memory()
+    after_optim = get_memory()
 
     result =  {'shard_opt': shard_opt,
                'rank': rank,
-               'model': model_mem,
-               'before_opt': before_optim,
-               'after_opt': after_optim,
+               'model': (model_mem, model_mem_max),
+               'before_opt': (before_optim, before_optim_max),
+               'after_opt': (after_optim, after_optim_max),
     }
     if rank > 0:
         dist.gather_object(result)
@@ -186,6 +198,7 @@ def train_one_step(model, x, y, optim):
     out = model(x)
     loss = cross_entropy(out, y)
     loss.backward()
+    model.finish_gradient_synchronization()
     optim.step()
 
     if torch.cuda.is_available(): torch.cuda.synchronize()
@@ -205,6 +218,7 @@ def get_model_optim(device, shard_opt=True):
     model = BasicsTransformerLM(vocab_size=vocab, context_length = context_length, d_model = d_model, num_layers = num_layers, num_heads = num_heads, d_ff=d_ff)
 
     model.to(device)
+    model = DDP(model)
 
     if shard_opt:
         optim = ShardedOptimizer(model.parameters(), AdamW)
