@@ -30,6 +30,7 @@ def setup(rank, world_size):
     os.environ["MASTER_PORT"] = "29500"
     dist.init_process_group(nccl_if_available(), rank=rank, world_size=world_size)
 
+
 def distributed_demo(rank, world_size, vector_size, size_str):
     setup(rank, world_size)
     device = cuda_if_available(rank)
