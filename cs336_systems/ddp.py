@@ -15,6 +15,23 @@ from cs336_basics.nn_utils import cross_entropy
 from cs336_systems.bench_model import MODEL_PARAM_DICT
 
 
+LOCAL = False
+if LOCAL:
+    VOCAB_SIZE = 100
+    SEQ_LEN = 32
+    BATCH_SIZE = 4
+    WARMUP = 1
+    BENCH_ITER = 1
+    OUTPUT_DIR = 'outputs/ddp'
+else:
+    VOCAB_SIZE = 10000
+    SEQ_LEN = 512
+    BATCH_SIZE = 4
+    WARMUP = 5
+    BENCH_ITER = 10
+    OUTPUT_DIR = '/czye/cs336/ass2/ddp'
+
+
 def nccl_if_available():
     if torch.cuda.is_available():
         return 'nccl'
@@ -164,23 +181,6 @@ def ddp_local(rank, world_size):
     dist.destroy_process_group()
 
 
-LOCAL = False
-if LOCAL:
-    VOCAB_SIZE = 100
-    SEQ_LEN = 32
-    BATCH_SIZE = 4
-    WARMUP = 1
-    BENCH_ITER = 1
-    OUTPUT_DIR = 'outputs/ddp'
-else:
-    VOCAB_SIZE = 10000
-    SEQ_LEN = 512
-    BATCH_SIZE = 4
-    WARMUP = 5
-    BENCH_ITER = 10
-    OUTPUT_DIR = '/czye/cs336/ass2/ddp'
-
-
 def bench_ddp(rank, world_size, ddp_class):
     setup(rank, world_size)
     device = cuda_if_available(rank)
@@ -237,8 +237,8 @@ def train_one_step(ddp_model, x, y, optim, device, benchmark=True):
 
 
 def get_model_optim(device):
-    model_params = MODEL_PARAM_DICT['tiny']
-    # model_params = MODEL_PARAM_DICT['medium']
+    model_size = 'tiny' if LOCAL else 'medium'
+    model_params = MODEL_PARAM_DICT[model_size]
     vocab = VOCAB_SIZE
     context_length = SEQ_LEN
     d_model = model_params['d_model']
