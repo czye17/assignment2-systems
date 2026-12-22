@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import torch
 
-from cs336_systems.flashattention import PyFlashAttention, TritonFlashAttention
-from cs336_systems.ddp import DDP
+# from cs336_systems.flashattention import PyFlashAttention, TritonFlashAttention
+from cs336_systems.ddp import DDP, DDPFlat
 
 
 def get_flashattention_autograd_function_pytorch() -> type:
@@ -53,7 +53,7 @@ def get_ddp(module: torch.nn.Module) -> torch.nn.Module:
         Instance of a DDP class.
     """
     # For example: return DDP(module)
-    return DDP(module)
+    return DDPFlat(module)
 
 
 def ddp_on_after_backward(ddp_model: torch.nn.Module, optimizer: torch.optim.Optimizer):
