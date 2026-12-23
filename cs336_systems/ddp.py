@@ -8,12 +8,15 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from cs336_basics.optimizer import AdamW
-from cs336_basics.model import BasicsTransformerLM
+from cs336_basics.model import BasicsTransformerLM, Linear, Embedding, RMSNorm
 from cs336_basics.data import get_batch
 from cs336_basics.nn_utils import cross_entropy
 from cs336_systems.bench_model import MODEL_PARAM_DICT
 
+# TODO: Figure out FSDP
 
+
+DEBUG = False
 LOCAL = not torch.cuda.is_available()
 if LOCAL:
     VOCAB_SIZE = 100
@@ -164,42 +167,183 @@ class DDP(nn.Module):
         self.handle_list = []
 
 
-class _FC2(nn.Module):
-    def __init__(self):
+class ToyFSDPModel(nn.Module):
+    """Simple model using cs336_basics Linear and Embedding for FSDP testing."""
+
+    def __init__(self, vocab_size=100, d_model=64, d_ff=128):
         super().__init__()
-        self.fc = nn.Linear(10, 50, bias=True)
-        self.fc.bias.requires_grad = False
+        from cs336_basics.model import Embedding, Linear, RMSNorm
+
+        self.embedding = Embedding(vocab_size, d_model)
+        self.norm1 = RMSNorm(d_model)
+        self.linear1 = Linear(d_model, d_ff)
+        self.norm2 = RMSNorm(d_ff)
+        self.linear2 = Linear(d_ff, d_model)
+        self.lm_head = Linear(d_model, vocab_size)
 
     def forward(self, x):
-        x = self.fc(x)
+        x = self.embedding(x)
+        x = self.norm1(x)
+        x = self.linear1(x)
+        x = torch.relu(x)
+        x = self.norm2(x)
+        x = self.linear2(x)
+        x = self.lm_head(x)
         return x
 
 
-class ToyModel(nn.Module):
-    def __init__(self):
+class FSDP(nn.Module):
+    def __init__(self, model, compute_dtype):
         super().__init__()
-        self.fc1 = nn.Linear(10, 10, bias=False)
-        self.fc2 = _FC2()
-        self.fc3 = nn.Linear(50, 10, bias=False)
-        self.relu = nn.ReLU()
-        self.no_grad_fixed_param = nn.Parameter(torch.tensor([2.0, 2.0]), requires_grad=False)
+        self.module = model
+        self.compute_dtype = compute_dtype
+        self.grad_handle_list = []
 
-    def forward(self, x):
-        x = self.relu(self.fc1(x))
-        x = self.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+                if param.requires_grad:
+                    param.register_post_accumulate_grad_hook(self.fsdp_post_grad_hook_param)
+
+        self.triggers = {}
+        self.bck_triggers = {}
+        self.master_weights = {}
+        self.weight_shapes = {}
+        self.fwd_handles = {}
+        self.bck_handles = {}
+
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+
+        param_list = []
+        mod_cnt = 0
+        with torch.no_grad():
+            for mod in model.modules():
+                if isinstance(mod, Linear) or isinstance(mod, Embedding):
+                    param = mod.weight
+                    param_list.append(param)
+                    if mod_cnt == 0:
+                        trigger_mod = mod
+                        trigger_param = param
+                    out_shape, in_shape = param.shape
+                    self.weight_shapes[param] = (out_shape, in_shape)
+                    if DEBUG and rank == 0 and mod_cnt == 0:
+                        print(f'[setup] rank {rank} cnt {mod_cnt} full data {param.data}')
+
+                    assert (out_shape % world_size == 0), f'out shape {out_shape} does not divide world size {world_size}'
+                    start = rank * (out_shape // world_size)
+                    end = (rank + 1) * (out_shape // world_size)
+
+                    # permanent weight is slice of full weight
+                    self.master_weights[param] = param.data[start:end].detach().clone()
+                    param.data = self.master_weights[param]
+
+                    if DEBUG and mod_cnt == 0:
+                        print(f'[setup] rank {rank} cnt {mod_cnt} slice shape: {param.data.shape} full_shape {(out_shape, in_shape)}')
+                        print(f'[setup] rank {rank} cnt {mod_cnt} slice data: {param.data}')
+
+                    self.fwd_handles[param] = None
+                    self.bck_handles[param] = None
+                    if mod_cnt > 1:
+                        self.triggers[trigger_param] = param
+                        if isinstance(trigger_mod, Linear): self.bck_triggers[param] = trigger_param
+
+                    mod.register_forward_pre_hook(self.fsdp_fwd_pre_hook)
+                    mod.register_forward_hook(self.fsdp_fwd_post_hook)
+                    if isinstance(mod, Linear): 
+                        mod.register_full_backward_pre_hook(self.fsdp_pre_grad_hook)
+
+                    mod_cnt += 1
+                    if mod_cnt > 1:
+                        trigger_mod = mod
+                        trigger_param = param
+
+        self.bck_param_ids = [id(p) for p in param_list[-2:]] if len(param_list) > 2 else [id(p) for p in param_list]
+        self.fwd_params = param_list[:2] if len(param_list) > 2 else param_list
+
+    def fsdp_fwd_pre_hook(self, mod, x):
+        param = mod.weight
+        if self.fwd_handles[param] is not None:
+            self.fwd_handles[param].wait()
+            self.fwd_handles[param] = None
+        if DEBUG:
+            rank = dist.get_rank()
+            print(f'[pre-hook] rank {rank} shape: {param.data.shape} type: {param.data.dtype}')
+
+    def gather_param_weight(self, param, fwd=True):
+        out_shape, in_shape = self.weight_shapes[param]
+        param.data = torch.empty((out_shape, in_shape), dtype=self.compute_dtype, device=param.device)
+        handle = dist.all_gather_into_tensor(param.data, self.master_weights[param].to(self.compute_dtype), async_op=True)
+        if fwd:
+            self.fwd_handles[param] = handle
+        else:
+            self.bck_handles[param] = handle
+    
+    def fsdp_fwd_post_hook(self, mod, x, out):
+        param = mod.weight
+        if param in self.triggers:
+            with torch.no_grad():
+                target_param = self.triggers[param]
+                self.gather_param_weight(target_param)
+                param.data = self.master_weights[param]
+
+                if DEBUG:
+                    rank = dist.get_rank()
+                    print(f'[post-hook] rank {rank} target shape: {target_param.data.shape} desired: {self.weight_shapes[target_param]}')
+                    print(f'[post-hook] rank {rank} shape: {param.data.shape} dtype: {param.data.dtype} full shape: {self.weight_shapes[target_param]}')
+
+    def fsdp_pre_grad_hook(self, mod, grad_out):
+        param = mod.weight
+        if id(param) in self.bck_param_ids:
+            self.gather_param_weight(param, fwd=False)
+        if self.bck_handles[param] is not None:
+            self.bck_handles[param].wait()
+            self.bck_handles[param] = None
+
+    def fsdp_post_grad_hook_param(self, p):
+        world_size = dist.get_world_size()
+        p.grad /= world_size
+        if p in self.weight_shapes:
+            p.data = self.master_weights[p]
+
+            rank_grad = p.grad.data.detach().clone().to(torch.float32)
+            out_shape, in_shape = self.weight_shapes[p]
+            p.grad.data = torch.empty((out_shape // world_size, in_shape), dtype=torch.float32, device=p.device)
+            if DEBUG:
+                rank = dist.get_rank()
+                print(f'[post-grad] rank {rank} rank grad shape: {rank_grad.shape} full grad shape: {p.grad.data.shape}')
+                print(f'[post-grad] rank {rank} total shape: {self.weight_shapes[p]}')
+                print(f'[post-grad] rank {rank} rank grad dtype: {rank_grad.dtype} full grad dtype: {p.grad.data.dtype}')
+            handle = dist.reduce_scatter_tensor(p.grad.data, rank_grad, async_op=True)
+        else:
+            handle = dist.all_reduce(p.grad, async_op=True)
+        self.grad_handle_list.append(handle)
+
+        if p in self.bck_triggers:
+            with torch.no_grad():
+                target_param = self.bck_triggers[p]
+                self.gather_param_weight(target_param, fwd=False)
+
+    def forward(self, *inputs, **kwargs):
+        for param in self.fwd_params:
+            self.gather_param_weight(param)
+        return self.module(*inputs, **kwargs)
+
+    def finish_gradient_synchronization(self):
+        for h in self.grad_handle_list:
+            h.wait()
+        self.grad_handle_list = []
 
 
-def ddp_local(rank, world_size):
+def ddp_local(rank, world_size, ddp_class):
     setup(rank, world_size)
     device = cuda_if_available(rank)
+    model = ToyFSDPModel().to(device)
 
-    model = ToyModel().to(device=device)
-    ddp_model = DDP(model)
-    optim = AdamW(ddp_model.parameters())
+    optim = AdamW(params=model.parameters())
+    ddp_model = ddp_class(model, compute_dtype=torch.float16)
 
-    x = torch.rand((4, 10), device=device)
+    x = torch.randint(0, 100, (BATCH_SIZE * SEQ_LEN,), device=device)
 
     optim.zero_grad()
     out = ddp_model(x)
@@ -288,9 +432,10 @@ def get_model_optim(device):
 
 def main():
     world_size = 2
-    mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
-    mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
-    mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
+    mp.spawn(fn=ddp_local, args=(world_size, FSDP), nprocs=world_size, join=True)
+    # mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
+    # mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
+    # mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
 
 
 if __name__ == '__main__':

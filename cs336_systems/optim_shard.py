@@ -32,6 +32,15 @@ else:
     OUTPUT_DIR = '/czye/cs336/ass2/ddp'
 
 
+"""
+Differences between this implmentation all ZeRO Stage 1
+
+1. We partition by tensor (not by parameter), so the partitions are not exactly equal.
+2. ZeRO uses a single all-gather to gather all parameters, whereas we broadcast one param at a time.
+3. 
+"""
+
+
 class ShardedOptimizer(torch.optim.Optimizer):
     def __init__(self, params, optimizer_cls, **kwargs): 
         world_size = dist.get_world_size()
