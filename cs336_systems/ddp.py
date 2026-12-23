@@ -270,14 +270,18 @@ class FSDP(nn.Module):
             rank = dist.get_rank()
             print(f'[pre-hook] rank {rank} shape: {param.data.shape} type: {param.data.dtype}')
 
-    def gather_param_weight(self, param, fwd=True):
+    def gather_param_weight(self, param, fwd=True, async_op=True):
         out_shape, in_shape = self.weight_shapes[param]
-        param.data = torch.empty((out_shape, in_shape), dtype=self.compute_dtype, device=param.device)
-        handle = dist.all_gather_into_tensor(param.data, self.master_weights[param].to(self.compute_dtype), async_op=True)
-        if fwd:
-            self.fwd_handles[param] = handle
+        if async_op:
+            param.data = torch.empty((out_shape, in_shape), dtype=self.compute_dtype, device=param.device)
+            handle = dist.all_gather_into_tensor(param.data, self.master_weights[param].to(self.compute_dtype), async_op=True)
+            if fwd:
+                self.fwd_handles[param] = handle
+            else:
+                self.bck_handles[param] = handle
         else:
-            self.bck_handles[param] = handle
+            param.data = torch.empty((out_shape, in_shape), dtype=torch.float32, device=param.device)
+            dist.all_gather_into_tensor(param.data, self.master_weights[param], async_op=False)
     
     def fsdp_fwd_post_hook(self, mod, x, out):
         param = mod.weight
@@ -333,6 +337,14 @@ class FSDP(nn.Module):
         for h in self.grad_handle_list:
             h.wait()
         self.grad_handle_list = []
+
+    def gather_full_params(self):
+        param_dict = {}
+        for name, param in self.module.named_parameters():
+            if param in self.weight_shapes:
+                self.gather_param_weight(param, async_op=False)
+            param_dict[name] = param.data
+        return param_dict
 
 
 def ddp_local(rank, world_size, ddp_class):
