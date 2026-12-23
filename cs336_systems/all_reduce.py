@@ -5,11 +5,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+import argparse
 from statistics import mean
 
 WARMUP = 5
 ITERS = 10
-OUTPUT_PATH = '/czye/cs336/ass2/parallel/all_reduce.json'
 # OUTPUT_PATH = 'outputs/all_reduce_local.json'
 
 def nccl_if_available():
@@ -31,7 +31,7 @@ def setup(rank, world_size):
     dist.init_process_group(nccl_if_available(), rank=rank, world_size=world_size)
 
 
-def distributed_demo(rank, world_size, vector_size, size_str):
+def distributed_demo(rank, world_size, vector_size, size_str, output_path):
     setup(rank, world_size)
     device = cuda_if_available(rank)
     data = torch.rand((vector_size,), device=device)
@@ -61,15 +61,15 @@ def distributed_demo(rank, world_size, vector_size, size_str):
             'max': max(output_list)
         }
 
-        if os.path.exists(OUTPUT_PATH):
-            with open(OUTPUT_PATH, 'r') as f:
+        if os.path.exists(output_path):
+            with open(output_path, 'r') as f:
                 output_obj = json.load(f)
                 output_obj[str((world_size, size_str))] = result
         else:
             output_obj = {
                 str((world_size, size_str)): result
             }
-        with open(OUTPUT_PATH, 'w') as f:
+        with open(output_path, 'w') as f:
             json.dump(output_obj, f)
     else:
         dist.gather_object(average_time)
@@ -78,11 +78,19 @@ def distributed_demo(rank, world_size, vector_size, size_str):
 
 
 def main():
-    os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
-    for world_size in [2, 4, 6]:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--world-sizes', type=int, nargs='+', help='world sizes')
+    parser.add_argument('--output', type=str, help='output path')
+    args = parser.parse_args()
+
+    output_path = args.output
+    world_sizes = args.world_sizes
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    for world_size in world_sizes:
         for data_size_mb in [1, 10, 100, 1000]:
             vector_size = int((data_size_mb * 1e6) // 4) # length of float32 array
-            mp.spawn(fn=distributed_demo, args=(world_size, vector_size, data_size_mb), nprocs=world_size, join=True)
+            mp.spawn(fn=distributed_demo, args=(world_size, vector_size, data_size_mb, output_path), nprocs=world_size, join=True)
             
 
 if __name__ == '__main__':
