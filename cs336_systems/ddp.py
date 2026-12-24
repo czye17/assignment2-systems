@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.cuda.nvtx as nvtx
 import torch.nn as nn
 
 from cs336_basics.optimizer import AdamW
@@ -24,7 +25,7 @@ if LOCAL:
     BATCH_SIZE = 4
     WARMUP = 1
     BENCH_ITER = 1
-    OUTPUT_DIR = 'outputs/ddp'
+    OUTPUT_DIR = 'outputs/ddp_local/'
 else:
     VOCAB_SIZE = 10000
     SEQ_LEN = 512
@@ -385,9 +386,10 @@ def bench_ddp(rank, world_size, ddp_class):
         train_one_step(ddp_model, x, y, optim, device, benchmark=False)
 
     for i in range(BENCH_ITER):
-        elapsed, comm = train_one_step(ddp_model, x, y, optim, device, benchmark=True)
-        times.append(elapsed)
-        if comm is not None: comm_pcts.append(comm / elapsed)
+        with nvtx.range(f'ddp:{ddp_model.ddp_type}:{i}'):
+            elapsed, comm = train_one_step(ddp_model, x, y, optim, device, benchmark=True)
+            times.append(elapsed)
+            if comm is not None: comm_pcts.append(comm / elapsed)
 
     result =  {'type': ddp_model.ddp_type,
                'rank': rank,
@@ -413,11 +415,22 @@ def train_one_step(ddp_model, x, y, optim, device, benchmark=True):
     if benchmark: start_time = timeit.default_timer()
 
     optim.zero_grad()
-    out = ddp_model(x)
-    loss = cross_entropy(out, y)
-    loss.backward()
-    comm_time = ddp_model.finish_gradient_synchronization(benchmark=bench_comm)
-    optim.step()
+    if benchmark:
+        with nvtx.range('forward'):
+            out = ddp_model(x)
+        with nvtx.range('backward'):
+            loss = cross_entropy(out, y)
+            loss.backward()
+        with nvtx.range('grad_sync'):
+            comm_time = ddp_model.finish_gradient_synchronization(benchmark=bench_comm)
+        with nvtx.range('optim step'):
+            optim.step()
+    else:
+        out = ddp_model(x)
+        loss = cross_entropy(out, y)
+        loss.backward()
+        comm_time = ddp_model.finish_gradient_synchronization(benchmark=bench_comm)
+        optim.step()
 
     if device.startswith('cuda'): torch.cuda.synchronize()
     if benchmark: 
@@ -444,10 +457,10 @@ def get_model_optim(device):
 
 def main():
     world_size = 2
-    mp.spawn(fn=bench_fsdp, args=(world_size, ), nprocs=world_size, join=True)
-    # mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
-    # mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
-    # mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
+    # mp.spawn(fn=bench_fsdp, args=(world_size, ), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
 
 
 if __name__ == '__main__':
