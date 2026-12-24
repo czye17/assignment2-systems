@@ -347,13 +347,13 @@ class FSDP(nn.Module):
         return param_dict
 
 
-def ddp_local(rank, world_size, ddp_class):
+def bench_fsdp(rank, world_size):
     setup(rank, world_size)
     device = cuda_if_available(rank)
     model = ToyFSDPModel().to(device)
 
     optim = AdamW(params=model.parameters())
-    ddp_model = ddp_class(model, compute_dtype=torch.float16)
+    ddp_model = FSDP(model, compute_dtype=torch.float16)
 
     x = torch.randint(0, 100, (BATCH_SIZE * SEQ_LEN,), device=device)
 
@@ -444,7 +444,7 @@ def get_model_optim(device):
 
 def main():
     world_size = 2
-    mp.spawn(fn=ddp_local, args=(world_size, FSDP), nprocs=world_size, join=True)
+    mp.spawn(fn=bench_fsdp, args=(world_size, ), nprocs=world_size, join=True)
     # mp.spawn(fn=bench_ddp, args=(world_size, DDPNaive), nprocs=world_size, join=True)
     # mp.spawn(fn=bench_ddp, args=(world_size, DDPFlat), nprocs=world_size, join=True)
     # mp.spawn(fn=bench_ddp, args=(world_size, DDP), nprocs=world_size, join=True)
